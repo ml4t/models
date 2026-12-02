@@ -1,18 +1,32 @@
 # ml4t-models
 
-[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
+[![CI](https://github.com/ml4t/models/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ml4t/models/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/ml4t-models)](https://pypi.org/project/ml4t-models/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Python](https://img.shields.io/pypi/pyversions/ml4t-models)](https://pypi.org/project/ml4t-models/)
+[![Downloads](https://static.pepy.tech/badge/ml4t-models/month)](https://pepy.tech/project/ml4t-models)
 
 Finance-specific models for asset pricing, prediction, and portfolio learning.
 
 Documentation: [ml4trading.io/docs/models](https://www.ml4trading.io/docs/models/)
 
-## Part of the ML4T Library Ecosystem
+## The ML4T library ecosystem
 
-This library is one of seven interconnected ML4T libraries supporting the research and production workflow described in [Machine Learning for Trading](https://ml4trading.io).
+Six libraries cover one workflow, from raw market data to a strategy running against a
+broker. They share the data, artifact, and lifecycle contracts in
+[`ml4t-specs`](https://github.com/ml4t/specs), and they are the libraries used throughout
+[Machine Learning for Trading, 3rd Edition](https://github.com/stefan-jansen/machine-learning-for-trading).
 
-![ML4T Library Ecosystem](docs/images/ml4t_ecosystem_workflow_color.png)
+![The six ML4T libraries arranged as one left-to-right workflow: market data, feature and label
+engineering, modeling, signal and strategy evaluation, backtesting, and live deployment](docs/images/ml4t_ecosystem_workflow_color.png)
+
+| Stage | Library | What it does |
+|---|---|---|
+| Data | [`ml4t-data`](https://github.com/ml4t/data) | Market data acquisition from 19+ providers behind one interface |
+| Signal | [`ml4t-engineer`](https://github.com/ml4t/engineer) | Features, labels, alternative bars, and leakage-safe datasets |
+| Models | `ml4t-models` (this repository) | Finance-native latent factors, SDFs, prediction, and portfolio learning |
+| Evaluation | [`ml4t-diagnostic`](https://github.com/ml4t/diagnostic) | Feature validation, strategy diagnostics, and the Deflated Sharpe Ratio |
+| Strategy | [`ml4t-backtest`](https://github.com/ml4t/backtest) | Event-driven backtesting with realistic execution |
+| Deployment | [`ml4t-live`](https://github.com/ml4t/live) | Live trading with broker integrations and risk checks |
 
 ## What This Library Does
 
