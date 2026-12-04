@@ -40,7 +40,9 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install locked documentation environment
-        run: uv sync --locked --dev --extra docs --python "${{ steps.setup-python.outputs.python-path }}"
+        run: |
+          echo "UV_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
+          uv sync --locked --dev --extra docs --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Record source identity
         run: |

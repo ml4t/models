@@ -129,6 +129,7 @@ jobs:
           version: "0.10.9"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: setup-python
         with:
           python-version: "3.12"
 
@@ -148,8 +149,9 @@ jobs:
         env:
           ML4T_DOCS_COMMIT: ${{ needs.validate.outputs.commit }}
           ML4T_DOCS_VERSION: ${{ needs.validate.outputs.version }}
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: |
-          uv sync --locked --dev --extra docs --python 3.12
+          uv sync --locked --dev --extra docs
           uv run mkdocs build --strict
           python - <<'PY'
           import json
@@ -210,6 +212,7 @@ jobs:
         env:
           RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: uv run python scripts/ci/verify_docs_deployment.py
 
   publish:
