@@ -42,7 +42,9 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
-        run: uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
+        run: |
+          echo "UV_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
+          uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Run Ruff check
         run: uv run ruff check src/ tests/ examples/ scripts/
@@ -68,7 +70,9 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
-        run: uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
+        run: |
+          echo "UV_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
+          uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Run ty check
         run: uv run ty check
@@ -98,7 +102,9 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
-        run: uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
+        run: |
+          echo "UV_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
+          uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Measure coverage
         run: uv run pytest tests/ -q --cov-report=json:coverage.json
@@ -124,7 +130,9 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
-        run: uv sync --locked --dev --extra docs --python "${{ steps.setup-python.outputs.python-path }}"
+        run: |
+          echo "UV_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
+          uv sync --locked --dev --extra docs --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Build docs
         env:
@@ -158,7 +166,9 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install build checks
-        run: uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
+        run: |
+          echo "UV_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
+          uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Build candidate
         run: uv build --out-dir candidate/dist
@@ -226,7 +236,10 @@ jobs:
           --expected-commit "${{ github.sha }}"
 
       - name: Install development environment
-        run: uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
+        shell: bash
+        run: |
+          echo "UV_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
+          uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Run source tests
         run: uv run pytest tests/ -q --tb=short
@@ -279,8 +292,10 @@ jobs:
           path: candidate
 
       - name: Audit current contributor environment
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: |
-          uv sync --locked --dev --extra docs --python "${{ steps.setup-python.outputs.python-path }}"
+          uv sync --locked --dev --extra docs
           uv run --with pip-audit --with 'setuptools>=83.0.0' python -m pip_audit \
             --progress-spinner off
 
