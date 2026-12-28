@@ -271,7 +271,6 @@ def test_ci_uses_locked_dependencies_and_requires_cuda_for_releases() -> None:
         assert all("--locked" in command for command in sync_commands)
         assert all("--frozen" not in command for command in sync_commands)
     assert "inputs.release_version != ''" in ci
-    assert 'test "$CUDA_RESULT" = success' in ci
 
 
 def test_uv_locked_sync_supports_the_no_sources_policy() -> None:
@@ -286,3 +285,70 @@ def test_uv_locked_sync_supports_the_no_sources_policy() -> None:
     )
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("event", "version", "count"),
+    [("pull_request", "", 3), ("schedule", "", 5), ("workflow_call", "0.2.0", 9)],
+)
+def test_ci_matrix_executes_the_required_cadence(tmp_path, event, version, count) -> None:
+    job = _workflow("ci.yml")["jobs"]["policy"]
+    command = next(step["run"] for step in job["steps"] if step.get("id") == "matrix")
+    output = tmp_path / "outputs"
+    subprocess.run(
+        ["bash", "-e", "-c", command],
+        env={
+            **os.environ,
+            "RELEASE": version,
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+    )
+    entries = json.loads(output.read_text().removeprefix("matrix="))["include"]
+    assert len(entries) == count
+    assert {item["python-version"] for item in entries if item["os"] == "ubuntu-latest"} == (
+        {"3.12", "3.14"} if event == "pull_request" else {"3.12", "3.13", "3.14"}
+    )
+    if version:
+        assert {(item["os"], item["python-version"]) for item in entries} == {
+            (host, python)
+            for host in ("ubuntu-latest", "macos-latest", "windows-latest")
+            for python in ("3.12", "3.13", "3.14")
+        }
+
+
+@pytest.mark.parametrize(
+    ("event", "version", "docs", "cuda_required"),
+    [
+        ("pull_request", "", "false", False),
+        ("push", "", "false", True),
+        ("push", "", "true", False),
+        ("workflow_call", "0.2.0", "false", True),
+    ],
+)
+def test_ci_partition_requires_cuda_for_code_on_main_and_releases(
+    event, version, docs, cuda_required
+) -> None:
+    job = _workflow("ci.yml")["jobs"]["qualify"]
+    command = next(
+        step["run"] for step in job["steps"] if step.get("name") == "Require every applicable check"
+    )
+    # Inspect the production selection before handing it to the independently tested shared gate.
+    selection = command.split("python .ci-policy")[0]
+    selection += 'printf "%s\\n" "${required[@]}"'
+    result = subprocess.check_output(
+        ["bash", "-e", "-c", selection],
+        text=True,
+        env={
+            **os.environ,
+            "DOCS_ONLY": docs,
+            "RELEASE": version,
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_REF": "refs/heads/main",
+        },
+    ).splitlines()
+    assert ("cuda-qualification" in result) == cuda_required
+    assert {"policy", "docs"} <= set(result)
+    if docs == "true":
+        assert set(result) == {"policy", "docs"}
