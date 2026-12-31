@@ -59,17 +59,45 @@ jobs:
 
   ecosystem-qualification:
     name: Ecosystem Qualification
-    needs: validate
+    needs: [validate, qualification]
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-    uses: ml4t/ecosystem/.github/workflows/qualify-library.yml@19a357686bb16cd8b1c2ec7366582f5d47136f57 # decision 0022
-    with:
-      profile: native-release
-      candidate-version: ${{ needs.validate.outputs.version }}
-      import-package: ml4t.models
-      prerelease-test-paths: >-
-        ["tests/test_configs.py", "tests/test_forecasters.py", "tests/test_integration_data.py",
-        "tests/test_pca_pipeline.py", "tests/test_rp_pca.py", "tests/test_types.py"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 19a357686bb16cd8b1c2ec7366582f5d47136f57 # decision 0022 identity helper
+          path: .ecosystem
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.9"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-candidate
+          path: candidate
+      - name: Verify qualified candidate identity
+        run: >-
+          uv run --no-project --python 3.12 python scripts/ci/candidate.py verify candidate
+          --expected-commit "${{ needs.validate.outputs.commit }}"
+          --expected-tree "${{ needs.validate.outputs.tree }}"
+          --expected-tag "v${{ needs.validate.outputs.version }}"
+      - name: Verify qualified wheel with shared identity helper
+        env:
+          CANDIDATE_VERSION: ${{ needs.validate.outputs.version }}
+          PYTHONPATH: .ecosystem/src
+        run: |
+          uv run --no-project --python 3.12 --no-build --with packaging==26.3 python - <<'PYTHON'
+          import os
+          from pathlib import Path
+          from ml4t_ecosystem.candidates import wheel_candidate_version
+          wheel, = Path("candidate/dist").glob("*.whl")
+          print(wheel_candidate_version(wheel, os.environ["CANDIDATE_VERSION"]))
+          PYTHON
 
   qualification:
     name: Qualify Release Candidate

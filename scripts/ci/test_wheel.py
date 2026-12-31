@@ -4,6 +4,7 @@ import argparse
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -139,12 +140,30 @@ def _check_consumer_types(python: Path, consumer: Path, root: Path) -> None:
         raise RuntimeError("installed-wheel consumer type check did not reject an invalid use")
 
 
-def test_wheel(candidate_dir: Path, python_version: str, mode: str) -> None:
+def _inventory(python: Path, destination: Path) -> None:
+    _run(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("candidate.py")),
+            "inventory",
+            str(destination),
+            "--python",
+            str(python),
+            "--exclude-project",
+        ]
+    )
+
+
+def test_wheel(
+    candidate_dir: Path, python_version: str, mode: str, *, audit_dir: Path | None = None
+) -> None:
     wheel = _wheel(candidate_dir)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         core_python = _new_venv(root, "core", python_version)
         _run(["uv", "pip", "install", "--python", str(core_python), str(wheel)])
+        if audit_dir is not None:
+            _inventory(core_python, audit_dir / "runtime-core-requirements.txt")
         _core_smoke(core_python)
 
         test_python = core_python
@@ -158,6 +177,17 @@ def test_wheel(candidate_dir: Path, python_version: str, mode: str) -> None:
                     "--python",
                     str(test_python),
                     f"{wheel}[all]",
+                ]
+            )
+            if audit_dir is not None:
+                _inventory(test_python, audit_dir / "runtime-all-requirements.txt")
+            _run(
+                [
+                    "uv",
+                    "pip",
+                    "install",
+                    "--python",
+                    str(test_python),
                     "pytest>=9.0.3",
                     "pytest-cov>=5.0.0",
                     "ty>=0.0.32",
@@ -209,8 +239,9 @@ def main() -> None:
     parser.add_argument("candidate_dir", type=Path)
     parser.add_argument("--python-version", required=True)
     parser.add_argument("--mode", choices=("full", "core"), required=True)
+    parser.add_argument("--audit-dir", type=Path)
     args = parser.parse_args()
-    test_wheel(args.candidate_dir, args.python_version, args.mode)
+    test_wheel(args.candidate_dir, args.python_version, args.mode, audit_dir=args.audit_dir)
 
 
 if __name__ == "__main__":

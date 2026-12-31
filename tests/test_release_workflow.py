@@ -427,14 +427,17 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(
 
 
 @pytest.mark.parametrize(
-    "document",
+    ("document", "attributes"),
     [
-        "README.md",
-        "docs/getting-started/quickstart.md",
-        "docs/user-guide/latent-factor-pipelines.md",
+        ("README.md", ""),
+        ("docs/getting-started/quickstart.md", ""),
+        ("docs/user-guide/latent-factor-pipelines.md", ""),
+        ("docs/user-guide/latent-factor-pipelines.md", ' title="pipeline.py"'),
     ],
 )
-def test_docs_job_rejects_a_broken_executable_example(tmp_path, document, bash_executable):
+def test_docs_job_rejects_a_broken_executable_example(
+    tmp_path, document, attributes, bash_executable
+):
     for relative in (
         "README.md",
         "docs/getting-started/quickstart.md",
@@ -446,9 +449,13 @@ def test_docs_job_rejects_a_broken_executable_example(tmp_path, document, bash_e
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / relative, destination)
     path = tmp_path / document
-    original = path.read_text()
+    original = path.read_text().replace("```python\n", f"```python{attributes}\n", 1)
     path.write_text(
-        original.replace("```python\n", "```python\nimport missing_documentation_dependency\n", 1)
+        original.replace(
+            f"```python{attributes}\n",
+            f"```python{attributes}\nimport missing_documentation_dependency\n",
+            1,
+        )
     )
     job = _workflow("ci.yml")["jobs"]["docs"]
     command = next(
@@ -487,5 +494,7 @@ def test_documented_python_imports_resolve() -> None:
 
 def test_documented_pipeline_composition_executes() -> None:
     path = ROOT / "docs/user-guide/latent-factor-pipelines.md"
-    for source in readme_smoke.extract_python_blocks(path.read_text(encoding="utf-8")):
+    sources = readme_smoke.extract_python_blocks(path.read_text(encoding="utf-8"))
+    assert sources, "Pipeline guide must contain an executable Python example"
+    for source in sources:
         exec(compile(source, str(path), "exec"), {"__name__": "__main__"})

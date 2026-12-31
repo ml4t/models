@@ -17,6 +17,22 @@ from typing import Any
 SCHEMA_VERSION = 1
 
 
+def freeze_requirements(destination: Path, python: str, *, exclude_project: bool = False) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    inventory = subprocess.check_output(
+        [
+            "uv",
+            "pip",
+            "freeze",
+            "--python",
+            python,
+            *(["--exclude", "ml4t-models"] if exclude_project else []),
+        ],
+        text=True,
+    )
+    destination.write_text(inventory, encoding="utf-8")
+
+
 def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None:
     """Build with the declared build environment and retain its resolved audit inventory."""
     candidate_dir.mkdir(parents=True, exist_ok=True)
@@ -43,10 +59,7 @@ def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None
             ],
             check=True,
         )
-        inventory = subprocess.check_output(
-            ["uv", "pip", "freeze", "--python", environment], text=True
-        )
-    (candidate_dir / "build-requirements.txt").write_text(inventory, encoding="utf-8")
+        freeze_requirements(candidate_dir / "build-requirements.txt", environment)
 
 
 def _sha256(path: Path) -> str:
@@ -247,6 +260,11 @@ def _parser() -> argparse.ArgumentParser:
     build_parser.add_argument("--python", default=sys.executable)
     build_parser.add_argument("--wheel", action="store_true")
 
+    inventory_parser = subparsers.add_parser("inventory")
+    inventory_parser.add_argument("destination", type=Path)
+    inventory_parser.add_argument("--python", required=True)
+    inventory_parser.add_argument("--exclude-project", action="store_true")
+
     create_parser = subparsers.add_parser("create")
     create_parser.add_argument("candidate_dir", type=Path)
     create_parser.add_argument("--commit-sha", required=True)
@@ -269,6 +287,8 @@ def main() -> None:
     args = _parser().parse_args()
     if args.command == "build":
         build(args.candidate_dir, args.python, wheel_only=args.wheel)
+    elif args.command == "inventory":
+        freeze_requirements(args.destination, args.python, exclude_project=args.exclude_project)
     elif args.command == "create":
         create(args.candidate_dir, args.commit_sha, args.git_tree)
     elif args.command == "verify":

@@ -69,7 +69,7 @@ def test_python_315_qualifies_the_published_core_without_torch() -> None:
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     workflows = tuple(
         (root / ".github/workflows" / name).read_text(encoding="utf-8")
-        for name in ("ecosystem.yml", "release.yml")
+        for name in ("ecosystem.yml",)
     )
 
     assert not any(
@@ -98,7 +98,7 @@ def test_python_315_qualifies_the_published_core_without_torch() -> None:
         assert match is not None
         configured_paths.append(set(re.findall(r'"([^"]+)"', match["paths"])))
 
-    assert configured_paths == [expected, expected]
+    assert configured_paths == [expected]
 
 
 def test_release_promotes_qualified_candidate_without_rebuilding() -> None:

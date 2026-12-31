@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import argparse
 import re
+import textwrap
 from pathlib import Path
 
 
 def extract_python_blocks(markdown: str) -> list[str]:
-    return re.findall(r"```python\r?\n(.*?)```", markdown, re.DOTALL)
+    pattern = (
+        r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*(?:python|py)(?:[ \t]+[^\r\n]*)?\r?\n"
+        r"(?P<code>.*?)^[ \t]*(?P=fence)[ \t]*$"
+    )
+    return [
+        textwrap.dedent(match["code"])
+        for match in re.finditer(pattern, markdown, re.DOTALL | re.MULTILINE)
+    ]
 
 
 def extract_quick_start(markdown: str) -> str:

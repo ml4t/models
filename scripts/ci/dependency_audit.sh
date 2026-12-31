@@ -26,16 +26,22 @@ if [[ "${1:-}" == --strict ]]; then
   exit 0
 fi
 
-uv export --locked --dev --extra docs --no-emit-project \
-  --output-file audit-reports/candidate-requirements.txt
+if [[ -z "$RELEASE_VERSION" && ( "$GITHUB_EVENT_NAME" == pull_request || \
+      "$GITHUB_EVENT_NAME" == push && "${BASE_SHA:-}" != 0000000000000000000000000000000000000000 ) ]]; then
+  [[ "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
+  [[ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]
+fi
+
+uv sync --locked --dev --extra docs --no-install-project --python "$UV_PYTHON"
+uv pip freeze --python .venv --exclude ml4t-models > audit-reports/candidate-requirements.txt
 candidate_status=0
 scan candidate audit-reports/candidate-requirements.txt || candidate_status=$?
 if [[ -n "$RELEASE_VERSION" || "$GITHUB_EVENT_NAME" != pull_request && "$GITHUB_EVENT_NAME" != push || \
       "$GITHUB_EVENT_NAME" == push && "${BASE_SHA:-}" == 0000000000000000000000000000000000000000 ]]; then
   test "$candidate_status" = 0
 else
-  uv export --project .audit-base --locked --dev --extra docs --no-emit-project \
-    --output-file "$PWD/audit-reports/base-requirements.txt"
+  uv sync --project .audit-base --locked --dev --extra docs --no-install-project --python "$UV_PYTHON"
+  uv pip freeze --python .audit-base/.venv --exclude ml4t-models > audit-reports/base-requirements.txt
   base_status=0
   scan base audit-reports/base-requirements.txt || base_status=$?
   test "$candidate_status" -le 1

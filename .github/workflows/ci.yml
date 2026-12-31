@@ -313,16 +313,6 @@ jobs:
         shell: bash
         run: bash scripts/ci/dependency_audit.sh --strict build rebuilt/build-requirements.txt
 
-      - name: Retain native build audit
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: native-build-audit-${{ matrix.os }}-${{ matrix.python-version }}
-          path: |
-            rebuilt/build-requirements.*
-            audit-reports/
-          if-no-files-found: error
-
       - name: Verify platform-independent wheel contents
         run: python scripts/ci/candidate.py compare-wheel candidate rebuilt/dist
 
@@ -336,7 +326,52 @@ jobs:
         run: >-
           python scripts/ci/test_wheel.py candidate
           --python-version "${{ steps.setup-python.outputs.python-path }}"
-          --mode full
+          --mode full --audit-dir audit-reports
+
+      - name: Audit installed runtime dependencies strictly
+        shell: bash
+        run: |
+          status=0
+          for profile in runtime-core runtime-all; do
+            result=0
+            bash scripts/ci/dependency_audit.sh --strict "$profile" \
+              "audit-reports/${profile}-requirements.txt" || result=$?
+            if [[ "$result" != 0 ]]; then status=1; fi
+          done
+          exit "$status"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 611285d05560e90341d069ffaf377f20b897395d # decision 0021, advisory consistency repair
+          path: .ci-policy
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.release_version == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'))
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          path: .audit-base
+          persist-credentials: false
+
+      - name: Audit current contributor environment
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci/dependency_audit.sh
+
+      - name: Retain native dependency audits
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-dependency-audit-${{ matrix.os }}-${{ matrix.python-version }}
+          path: |
+            rebuilt/build-requirements.*
+            audit-reports/
+          if-no-files-found: error
 
   dependency-audit:
     name: Dependency Audit
@@ -361,35 +396,6 @@ jobs:
         with:
           name: release-candidate
           path: candidate
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ml4t/ecosystem
-          ref: 611285d05560e90341d069ffaf377f20b897395d # decision 0021, advisory consistency repair
-          path: .ci-policy
-          persist-credentials: false
-
-      - name: Check trusted baseline identity
-        if: inputs.release_version == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'))
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.release_version == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'))
-        with:
-          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
-          path: .audit-base
-          persist-credentials: false
-
-      - name: Audit current contributor environment
-        env:
-          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
-          RELEASE_VERSION: ${{ inputs.release_version }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: bash scripts/ci/dependency_audit.sh
 
       - name: Audit default runtime and build dependencies strictly
         if: ${{ !cancelled() }}
