@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import torch  # noqa: F401
+import torch
 
 from ml4t.models import (
     DeepPortfolioConfig,
@@ -355,3 +355,37 @@ def test_deep_portfolio_graph_masks_train_with_multiple_heads(
     assert fit.converged
     assert prediction.weights.shape == (2, 3, 2)
     assert np.isfinite(prediction.weights).all()
+
+
+@pytest.mark.parametrize(
+    ("model_class", "config_class", "sizes"),
+    [
+        (LSTMPortfolioModel, LSTMPortfolioConfig, {"hidden_size": 4}),
+        (
+            DeepPortfolioModel,
+            DeepPortfolioConfig,
+            {"d_model": 4, "n_heads": 1, "cross_attention_heads": 1, "macro_gnn_heads": 2},
+        ),
+    ],
+)
+def test_float32_single_sequence_predicts_on_cpu(model_class, config_class, sizes) -> None:
+    # Torch 2.16 on Apple silicon raised "could not create a primitive" here (issue #74).
+    rng = np.random.default_rng(1)
+    batch = PortfolioSequenceBatch(
+        features=rng.normal(size=(1, 8, 1, 2)),
+        returns=rng.normal(size=(1, 8, 1)) * 0.01,
+        timestamps=tuple(range(8)),
+        asset_ids=("a",),
+        adjacency_mask=np.ones((1, 1), dtype=bool),
+    )
+    model = model_class(
+        config_class(max_iters=1, eval_every=1, checkpoint_every=1, dtype="float32", **sizes)
+    )
+    model.fit(batch)
+
+    weights = model.predict(batch, checkpoint=1).weights
+    with torch.inference_mode():
+        inference_weights = model.predict(batch, checkpoint=1).weights
+
+    assert np.isfinite(weights).all()
+    np.testing.assert_allclose(inference_weights, weights, rtol=1e-5, atol=1e-6)

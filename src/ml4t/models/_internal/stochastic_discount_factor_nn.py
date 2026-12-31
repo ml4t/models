@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from ml4t.models._internal.torch_runtime import run_lstm
+
 
 class StochasticDiscountFactorNetwork(nn.Module):
     """Learn cross-sectional stochastic discount factor weights from characteristics and context."""
@@ -65,7 +67,7 @@ class StochasticDiscountFactorNetwork(nn.Module):
                     1, 1, self.state_dim, device=asset_features.device, dtype=asset_features.dtype
                 )
             context_seq = context_features.unsqueeze(0)
-            context_states, (h_n, c_n) = self.lstm(context_seq, (h0, c0))
+            context_states, (h_n, c_n) = run_lstm(torch, self.lstm, context_seq, (h0, c0))
             context_states = context_states.squeeze(0)
             context_tiled = context_states.unsqueeze(1).expand(-1, n_assets, -1)
             ffn_input = torch.cat([asset_features[mask], context_tiled[mask]], dim=1)
@@ -129,7 +131,7 @@ class MomentNetwork(nn.Module):
                     1, 1, self.state_dim, device=asset_features.device, dtype=asset_features.dtype
                 )
             context_seq = context_features.unsqueeze(0)
-            context_states, (h_n, c_n) = self.lstm(context_seq, (h0, c0))
+            context_states, (h_n, c_n) = run_lstm(torch, self.lstm, context_seq, (h0, c0))
             context_states = context_states.squeeze(0)
             context_tiled = context_states.unsqueeze(1).expand(-1, n_assets, -1)
             ffn_input = torch.cat([asset_features, context_tiled], dim=2)
@@ -200,7 +202,7 @@ class BetaNetwork(nn.Module):
                     1, 1, self.state_dim, device=asset_features.device, dtype=asset_features.dtype
                 )
             context_seq = context_features.unsqueeze(0)
-            context_states, (h_n, c_n) = self.lstm(context_seq, (h0, c0))
+            context_states, (h_n, c_n) = run_lstm(torch, self.lstm, context_seq, (h0, c0))
             context_states = context_states.squeeze(0)
             context_tiled = context_states.unsqueeze(1).expand(-1, n_assets, -1)
             ffn_input = torch.cat([asset_features[mask], context_tiled[mask]], dim=1)
