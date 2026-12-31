@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import torch  # noqa: F401
+import torch
 
 from ml4t.models import (
     DeepPortfolioConfig,
@@ -383,4 +383,9 @@ def test_float32_single_sequence_predicts_on_cpu(model_class, config_class, size
     )
     model.fit(batch)
 
-    assert np.isfinite(model.predict(batch, checkpoint=1).weights).all()
+    weights = model.predict(batch, checkpoint=1).weights
+    with torch.inference_mode():
+        inference_weights = model.predict(batch, checkpoint=1).weights
+
+    assert np.isfinite(weights).all()
+    np.testing.assert_allclose(inference_weights, weights)

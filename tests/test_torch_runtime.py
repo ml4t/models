@@ -171,22 +171,27 @@ def test_seed_torch_allows_mps_without_manual_seed() -> None:
 
 
 @pytest.mark.parametrize("disabled_mode", [torch.no_grad, torch.inference_mode])
-def test_single_sequence_lstm_on_macos_runs_with_thread_local_grad_mode(
+def test_single_sequence_float32_lstm_on_macos_runs_as_a_batch_of_two(
     monkeypatch, disabled_mode
 ) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
-    lstm = torch.nn.LSTM(3, 4, batch_first=True).eval()
-    # Computed with gradients enabled, which also works on an affected Mac.
-    expected = lstm(torch.ones(1, 5, 3))[0].detach()
-    grad_modes: list[bool] = []
-    lstm.register_forward_pre_hook(lambda *_: grad_modes.append(torch.is_grad_enabled()))
+    torch.manual_seed(0)
 
     with disabled_mode():
-        inputs = torch.ones(1, 5, 3)
-        state = (torch.zeros(1, 1, 4), torch.zeros(1, 1, 4))
+        # Built inside the mode, as the models build their networks during predict().
+        lstm = torch.nn.LSTM(3, 4, num_layers=2, batch_first=True).eval()
+        inputs = torch.randn(1, 5, 3)
+        state = (torch.randn(2, 1, 4), torch.randn(2, 1, 4))
+        batch_sizes: list[int] = []
+        hook = lstm.register_forward_pre_hook(lambda _, args: batch_sizes.append(len(args[0])))
         outputs, (h_n, c_n) = run_lstm(torch, lstm, inputs, state)
-        assert not torch.is_grad_enabled()
+        hook.remove()
+        # A batch of two works on an affected Mac, so it serves as the reference.
+        expected, (h_ref, c_ref) = lstm(
+            inputs.repeat(2, 1, 1), tuple(value.repeat(1, 2, 1) for value in state)
+        )
 
-    assert grad_modes == [True]
-    assert not any(value.requires_grad for value in (outputs, h_n, c_n))
-    torch.testing.assert_close(outputs, expected)
+    assert batch_sizes == [2]
+    torch.testing.assert_close(outputs, expected[:1])
+    torch.testing.assert_close(h_n, h_ref[:, :1])
+    torch.testing.assert_close(c_n, c_ref[:, :1])

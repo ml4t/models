@@ -21,21 +21,21 @@ def run_lstm(torch: Any, lstm: Any, inputs: Any, state: Any) -> Any:
     """Run a batch-first LSTM, avoiding a oneDNN kernel that is missing on Apple silicon.
 
     Torch 2.16 on macOS raises "could not create a primitive" for a CPU float32 LSTM with batch
-    size 1 and gradients disabled (https://github.com/pytorch/pytorch/issues/210121). With
-    gradients enabled it runs, and grad mode is local to the thread, so that one case is run with
-    gradients enabled and its outputs are detached.
+    size 1 and gradients disabled (https://github.com/pytorch/pytorch/issues/210121). Batch size 2
+    has a kernel, so that one case runs the sequence twice side by side and keeps the first copy.
     """
 
     if (
         sys.platform == "darwin"
         and inputs.device.type == "cpu"
+        and inputs.dtype == torch.float32
         and inputs.shape[0] == 1
         and not torch.is_grad_enabled()
     ):
-        with torch.inference_mode(False), torch.enable_grad():
-            # Clones turn inference tensors into tensors that autograd accepts.
-            outputs, (h_n, c_n) = lstm(inputs.clone(), tuple(value.clone() for value in state))
-        return outputs.detach(), (h_n.detach(), c_n.detach())
+        outputs, (h_n, c_n) = lstm(
+            inputs.repeat(2, 1, 1), tuple(value.repeat(1, 2, 1) for value in state)
+        )
+        return outputs[:1], (h_n[:, :1].contiguous(), c_n[:, :1].contiguous())
     return lstm(inputs, state)
 
 
