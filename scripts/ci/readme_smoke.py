@@ -9,14 +9,29 @@ from pathlib import Path
 
 
 def extract_python_blocks(markdown: str) -> list[str]:
-    pattern = (
-        r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*(?:python|py)(?:[ \t]+[^\r\n]*)?\r?\n"
-        r"(?P<code>.*?)^[ \t]*(?P=fence)[ \t]*$"
-    )
-    return [
-        textwrap.dedent(match["code"])
-        for match in re.finditer(pattern, markdown, re.DOTALL | re.MULTILINE)
-    ]
+    blocks = []
+    fence = ""
+    python = False
+    lines: list[str] = []
+    for line in markdown.splitlines(keepends=True):
+        stripped = line.strip()
+        if fence:
+            if len(stripped) >= len(fence) and set(stripped) == {fence[0]}:
+                if python:
+                    blocks.append(textwrap.dedent("".join(lines)))
+                fence = ""
+                lines = []
+            else:
+                lines.append(line)
+        elif opening := re.fullmatch(r"[ \t]*(`{3,}|~{3,})([^\r\n]*)", line.rstrip("\r\n")):
+            fence, info = opening.groups()
+            info = info.strip()
+            python = bool(re.match(r"(?:python|py)(?:\s|$)", info)) or (
+                info.startswith("{")
+                and info.endswith("}")
+                and bool(re.search(r"(?:^|\s)\.(?:python|py)(?:\s|$)", info[1:-1]))
+            )
+    return blocks
 
 
 def extract_quick_start(markdown: str) -> str:

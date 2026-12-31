@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import re
 import runpy
 from pathlib import Path
 
 import pytest
+
+from scripts.ci.readme_smoke import extract_python_blocks
 
 EXAMPLES = (
     "latent_factor_pipeline.py",
@@ -25,7 +26,7 @@ def test_examples_execute(example: str) -> None:
 def test_documented_quickstart_executes(capsys: pytest.CaptureFixture[str]) -> None:
     root = Path(__file__).parents[1]
     content = (root / "docs/getting-started/quickstart.md").read_text(encoding="utf-8")
-    source = re.search(r"```python\r?\n(.*?)```", content, re.DOTALL)
-    assert source is not None
-    exec(compile(source.group(1), "quickstart.md", "exec"), {"__name__": "__main__"})
+    sources = extract_python_blocks(content)
+    assert sources, "Quickstart must contain an executable Python example"
+    exec(compile(sources[0], "quickstart.md", "exec"), {"__name__": "__main__"})
     assert capsys.readouterr().out == "forecast shape: (2, 6)\n"

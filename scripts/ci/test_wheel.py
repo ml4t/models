@@ -27,6 +27,7 @@ REPOSITORY_ONLY_TESTS = frozenset(
 )
 
 DOCUMENTATION_TEST_INPUTS = (
+    Path("scripts/ci/readme_smoke.py"),
     Path("README.md"),
     Path("docs/getting-started/quickstart.md"),
     Path("docs/user-guide/stochastic-discount-factor.md"),

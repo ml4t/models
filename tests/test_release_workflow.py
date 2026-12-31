@@ -427,21 +427,26 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(
 
 
 @pytest.mark.parametrize(
-    ("document", "attributes"),
+    ("document", "fence_info"),
     [
-        ("README.md", ""),
-        ("docs/getting-started/quickstart.md", ""),
-        ("docs/user-guide/latent-factor-pipelines.md", ""),
-        ("docs/user-guide/latent-factor-pipelines.md", ' title="pipeline.py"'),
+        ("README.md", "python"),
+        ("docs/getting-started/quickstart.md", "python"),
+        ("docs/user-guide/latent-factor-pipelines.md", "python"),
+        ("docs/user-guide/latent-factor-pipelines.md", 'python title="pipeline.py"'),
+        ("docs/getting-started/quickstart.md", 'python title="quickstart.py"'),
+        ("docs/getting-started/quickstart.md", '{.python title="quickstart.py"}'),
+        ("docs/user-guide/latent-factor-pipelines.md", '{.python title="pipeline.py"}'),
+        ("docs/user-guide/direct-asset-prediction.md", '{.python title="example.py"}'),
     ],
 )
 def test_docs_job_rejects_a_broken_executable_example(
-    tmp_path, document, attributes, bash_executable
+    tmp_path, document, fence_info, bash_executable
 ):
     for relative in (
         "README.md",
         "docs/getting-started/quickstart.md",
         "docs/user-guide/latent-factor-pipelines.md",
+        "docs/user-guide/direct-asset-prediction.md",
         "tests/test_release_workflow.py",
         "tests/test_examples.py",
     ):
@@ -449,11 +454,11 @@ def test_docs_job_rejects_a_broken_executable_example(
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / relative, destination)
     path = tmp_path / document
-    original = path.read_text().replace("```python\n", f"```python{attributes}\n", 1)
+    original = path.read_text().replace("```python\n", f"```{fence_info}\n", 1)
     path.write_text(
         original.replace(
-            f"```python{attributes}\n",
-            f"```python{attributes}\nimport missing_documentation_dependency\n",
+            f"```{fence_info}\n",
+            f"```{fence_info}\nimport missing_documentation_dependency\n",
             1,
         )
     )
