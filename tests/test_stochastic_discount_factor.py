@@ -107,6 +107,19 @@ def test_float32_context_model_extracts_on_cpu_after_loading(tmp_path) -> None:
         expected.asset_weights,
     )
 
+    head = StochasticDiscountFactorBetaNetworkHead(
+        StochasticDiscountFactorConfig(
+            beta_state_dim=2,
+            beta_hidden_dim=4,
+            beta_n_epochs=1,
+            beta_checkpoint_interval=1,
+            dropout=0.0,
+            dtype="float32",
+        )
+    )
+    head.fit(expected, batch)
+    assert np.isfinite(head.predict(batch, checkpoint=1).signal_values).all()
+
 
 def test_stochastic_discount_factor_beta_head_returns_signals() -> None:
     rng = np.random.default_rng(11)

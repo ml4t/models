@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 import os
+import sys
+import threading
 from dataclasses import dataclass
 
 import pytest
+import torch
 
-from ml4t.models._internal.torch_runtime import resolve_device, resolve_dtype, seed_torch
+from ml4t.models._internal.torch_runtime import (
+    resolve_device,
+    resolve_dtype,
+    run_lstm,
+    seed_torch,
+)
 
 
 @dataclass(frozen=True)
@@ -161,3 +169,37 @@ def test_seed_torch_allows_mps_without_manual_seed() -> None:
     seed_torch(torch, 19, _FakeDevice("mps"))
 
     assert torch.seeds == [19]
+
+
+def test_overlapping_lstm_calls_keep_onednn_off_and_restore_it(monkeypatch) -> None:
+    # Without serialization the second call saves "off", the first restores "on" under it,
+    # and the second then leaves oneDNN disabled for the rest of the process.
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(torch.backends.mkldnn, "enabled", True)
+    first_inside, second_inside, first_done = (threading.Event() for _ in range(3))
+    seen: dict[str, bool] = {}
+
+    def first_lstm(inputs, state):
+        first_inside.set()
+        second_inside.wait(timeout=0.5)
+
+    def second_lstm(inputs, state):
+        second_inside.set()
+        first_done.wait(timeout=5)
+        seen["second"] = torch.backends.mkldnn.enabled
+
+    def call(lstm) -> None:
+        with torch.no_grad():
+            run_lstm(torch, lstm, torch.zeros(1, 2, 3), None)
+
+    first = threading.Thread(target=call, args=(first_lstm,))
+    second = threading.Thread(target=call, args=(second_lstm,))
+    first.start()
+    assert first_inside.wait(timeout=5)
+    second.start()
+    first.join(timeout=5)
+    first_done.set()
+    second.join(timeout=5)
+
+    assert seen == {"second": False}
+    assert torch.backends.mkldnn.enabled is True
