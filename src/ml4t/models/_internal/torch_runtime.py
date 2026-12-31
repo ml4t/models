@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from typing import Any
 
 
@@ -14,6 +15,29 @@ def import_torch() -> Any:
             "This model requires PyTorch. Install torch to use neural ML4T models."
         ) from exc
     return torch
+
+
+def run_lstm(torch: Any, lstm: Any, inputs: Any, state: Any) -> Any:
+    """Run a batch-first LSTM, avoiding a oneDNN kernel that is missing on Apple silicon.
+
+    Torch 2.16 on macOS raises "could not create a primitive" for a CPU float32 LSTM with batch
+    size 1 and gradients disabled (https://github.com/pytorch/pytorch/issues/210121). The oneDNN
+    switch is process-wide, so it is changed only for that case and restored after the call.
+    """
+
+    if (
+        sys.platform == "darwin"
+        and inputs.device.type == "cpu"
+        and inputs.shape[0] == 1
+        and not torch.is_grad_enabled()
+    ):
+        enabled = torch.backends.mkldnn.enabled
+        torch.backends.mkldnn.enabled = False
+        try:
+            return lstm(inputs, state)
+        finally:
+            torch.backends.mkldnn.enabled = enabled
+    return lstm(inputs, state)
 
 
 def resolve_device(torch: Any, requested: str) -> Any:
