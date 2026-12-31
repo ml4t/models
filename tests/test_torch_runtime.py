@@ -175,6 +175,7 @@ def test_single_sequence_float32_lstm_on_macos_runs_as_a_batch_of_two(
     monkeypatch, disabled_mode
 ) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(torch.backends.mkldnn, "is_available", lambda: True)
     torch.manual_seed(0)
 
     with disabled_mode():

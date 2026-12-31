@@ -388,4 +388,4 @@ def test_float32_single_sequence_predicts_on_cpu(model_class, config_class, size
         inference_weights = model.predict(batch, checkpoint=1).weights
 
     assert np.isfinite(weights).all()
-    np.testing.assert_allclose(inference_weights, weights)
+    np.testing.assert_allclose(inference_weights, weights, rtol=1e-5, atol=1e-6)

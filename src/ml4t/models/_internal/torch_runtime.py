@@ -27,6 +27,7 @@ def run_lstm(torch: Any, lstm: Any, inputs: Any, state: Any) -> Any:
 
     if (
         sys.platform == "darwin"
+        and torch.backends.mkldnn.is_available()
         and inputs.device.type == "cpu"
         and inputs.dtype == torch.float32
         and inputs.shape[0] == 1
