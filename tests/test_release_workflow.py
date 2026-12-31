@@ -369,3 +369,83 @@ def test_ci_partition_requires_cuda_for_code_on_main_and_releases(
     assert {"policy", "docs"} <= set(result)
     if docs == "true":
         assert set(result) == {"policy", "docs"}
+
+
+def test_candidate_build_inventory_includes_a_new_backend_requirement(tmp_path, bash_executable):
+    (tmp_path / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling", "typing-extensions>=4.12"]\n'
+        'build-backend = "hatchling.build"\n'
+        '[project]\nname = "ci-build-probe"\nversion = "0.0.1"\n'
+        '[tool.hatch.build.targets.wheel]\npackages = ["src/probe"]\n'
+        "[tool.hatch.build.targets.sdist]\n"
+        'include = ["src", "hatch_build.py", "pyproject.toml"]\n'
+        '[tool.hatch.build.hooks.custom]\npath = "hatch_build.py"\n'
+    )
+    package = tmp_path / "src" / "probe"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (tmp_path / "hatch_build.py").write_text(
+        "from hatchling.builders.hooks.plugin.interface import BuildHookInterface\n"
+        "from typing_extensions import override\n"
+        "class CustomBuildHook(BuildHookInterface):\n"
+        "    @override\n"
+        "    def initialize(self, version, build_data):\n"
+        "        pass\n"
+    )
+    scripts = tmp_path / "scripts" / "ci"
+    scripts.mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts/ci/candidate.py", scripts / "candidate.py")
+    job = _workflow("ci.yml")["jobs"]["build-candidate"]
+    command = next(step["run"] for step in job["steps"] if step.get("name") == "Build candidate")
+    subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env={**os.environ, "UV_PYTHON": sys.executable},
+        check=True,
+    )
+
+    inventory = (tmp_path / "candidate/build-requirements.txt").read_text()
+    assert "typing_extensions==" in inventory or "typing-extensions==" in inventory
+    assert "hatchling==" in inventory
+    assert len(list((tmp_path / "candidate/dist").glob("*.whl"))) == 1
+
+
+@pytest.mark.parametrize("document", ["README.md", "docs/getting-started/quickstart.md"])
+def test_docs_job_rejects_a_broken_executable_example(tmp_path, document, bash_executable):
+    for relative in (
+        "README.md",
+        "docs/getting-started/quickstart.md",
+        "tests/test_release_workflow.py",
+        "tests/test_examples.py",
+    ):
+        destination = tmp_path / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / relative, destination)
+    path = tmp_path / document
+    original = path.read_text()
+    path.write_text(
+        original.replace("```python\n", "```python\nimport missing_documentation_dependency\n", 1)
+    )
+    job = _workflow("ci.yml")["jobs"]["docs"]
+    command = next(
+        step["run"] for step in job["steps"] if step.get("name") == "Execute documentation examples"
+    )
+    environment = {
+        **os.environ,
+        "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+        "PYTHONPATH": str(ROOT),
+    }
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "missing_documentation_dependency" in result.stdout
+
+    path.write_text(original)
+    subprocess.run(
+        [bash_executable, "-e", "-c", command], cwd=tmp_path, env=environment, check=True
+    )

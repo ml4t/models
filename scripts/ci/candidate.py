@@ -3,7 +3,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import subprocess
+import sys
 import tarfile
+import tempfile
+import tomllib
 import zipfile
 from email.message import Message
 from email.parser import BytesParser
@@ -11,6 +15,37 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
+
+
+def build(candidate_dir: Path, python: str) -> None:
+    """Build with the declared build environment and retain its resolved audit inventory."""
+    candidate_dir.mkdir(parents=True, exist_ok=True)
+    requirements = candidate_dir / "build-requirements.in"
+    metadata = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    requirements.write_text("\n".join(metadata["build-system"]["requires"]) + "\n")
+    with tempfile.TemporaryDirectory(prefix=".venv-build-", dir=candidate_dir.parent) as directory:
+        environment = str(Path(directory).resolve())
+        subprocess.run(["uv", "venv", "--python", python, environment], check=True)
+        subprocess.run(
+            ["uv", "pip", "install", "--python", environment, "-r", str(requirements)],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "uv",
+                "build",
+                "--no-build-isolation",
+                "--python",
+                environment,
+                "--out-dir",
+                str(candidate_dir / "dist"),
+            ],
+            check=True,
+        )
+        inventory = subprocess.check_output(
+            ["uv", "pip", "freeze", "--python", environment], text=True
+        )
+    (candidate_dir / "build-requirements.txt").write_text(inventory, encoding="utf-8")
 
 
 def _sha256(path: Path) -> str:
@@ -206,6 +241,10 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    build_parser = subparsers.add_parser("build")
+    build_parser.add_argument("candidate_dir", type=Path)
+    build_parser.add_argument("--python", default=sys.executable)
+
     create_parser = subparsers.add_parser("create")
     create_parser.add_argument("candidate_dir", type=Path)
     create_parser.add_argument("--commit-sha", required=True)
@@ -226,7 +265,9 @@ def _parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = _parser().parse_args()
-    if args.command == "create":
+    if args.command == "build":
+        build(args.candidate_dir, args.python)
+    elif args.command == "create":
         create(args.candidate_dir, args.commit_sha, args.git_tree)
     elif args.command == "verify":
         verify(

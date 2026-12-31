@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -195,6 +195,12 @@ jobs:
             RELEASE_VERSION="$ML4T_DOCS_VERSION" \
             uv run python scripts/ci/verify_docs_deployment.py
 
+      - name: Execute documentation examples
+        run: >-
+          uv run pytest --no-cov -q
+          tests/test_release_workflow.py::test_readme_quick_start_is_an_executable_installed_package_contract
+          tests/test_examples.py::test_documented_quickstart_executes
+
   build-candidate:
     if: needs.policy.outputs.docs_only != 'true'
     name: Build Candidate
@@ -222,7 +228,7 @@ jobs:
           uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Build candidate
-        run: uv build --out-dir candidate/dist
+        run: uv run python scripts/ci/candidate.py build candidate
 
       - name: Record candidate identity
         run: >-
@@ -378,22 +384,20 @@ jobs:
           uv venv .audit-runtime --python "$UV_PYTHON"
           uv pip install --python .audit-runtime/bin/python "$wheel"
           uv pip freeze --python .audit-runtime/bin/python --exclude ml4t-models > audit-reports/runtime-requirements.txt
-          uv venv .audit-build --python "$UV_PYTHON"
-          uv pip install --python .audit-build/bin/python hatchling
-          uv pip freeze --python .audit-build/bin/python > audit-reports/build-requirements.txt
+          cp candidate/build-requirements.txt audit-reports/build-requirements.txt
           status=0
           for profile in runtime build; do
             result=0
-            .audit-scanner/bin/python -m pip_audit --strict --disable-pip --no-deps \
-              -r "audit-reports/${profile}-requirements.txt" -f json \
-              -o "audit-reports/${profile}.json" 2> "audit-reports/${profile}.stderr" || result=$?
-            printf '%s\n' "$result" > "audit-reports/${profile}.status"
+            bash scripts/ci/dependency_audit.sh --strict "$profile" \
+              "audit-reports/${profile}-requirements.txt" || result=$?
             if [[ "$result" != 0 ]]; then status=1; fi
           done
           exit "$status"
 
       - name: Audit supported minimum dependencies
         if: ${{ !cancelled() }}
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: |
           wheel="$(find candidate/dist -name '*.whl' -print -quit)"
           uv venv .audit-minimum --python "${{ steps.setup-python.outputs.python-path }}"
@@ -406,8 +410,8 @@ jobs:
             'pytest==9.0.3' \
             'setuptools>=83.0.0' \
             pip-audit
-          .audit-minimum/bin/python -m pip_audit --strict --progress-spinner off \
-            -f json -o audit-reports/minimum.json
+          uv pip freeze --python .audit-minimum/bin/python --exclude ml4t-models > audit-reports/minimum-requirements.txt
+          bash scripts/ci/dependency_audit.sh --strict minimum audit-reports/minimum-requirements.txt
 
       - name: Retain raw dependency reports and decisions
         if: always()
@@ -594,7 +598,7 @@ jobs:
           if-no-files-found: error
 
   qualify:
-    name: CI decision
+    name: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && inputs.release_version == '' && 'Maintenance CI decision' || 'CI decision' }}
     if: always()
     runs-on: ubuntu-latest
     needs: [policy, lint, typecheck, coverage, docs, build-candidate, stable-platform, python-prerelease, dependency-audit, cuda-qualification]
@@ -642,7 +646,7 @@ jobs:
         run: python source/scripts/ci/candidate.py verify candidate --expected-commit "${{ github.sha }}"
 
   legacy-decision:
-    name: Qualify Candidate
+    name: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && inputs.release_version == '' && 'Maintenance Qualify Candidate' || 'Qualify Candidate' }}
     if: always()
     runs-on: ubuntu-latest
     needs: qualify

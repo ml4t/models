@@ -2,12 +2,15 @@
 set -euo pipefail
 
 mkdir -p audit-reports
-uv venv .audit-scanner --python "$UV_PYTHON"
-uv pip install --python .audit-scanner/bin/python pip-audit
+if [[ ! -x .audit-scanner/bin/python ]]; then
+  uv venv .audit-scanner --python "$UV_PYTHON"
+  uv pip install --python .audit-scanner/bin/python pip-audit
+fi
 scanner="$PWD/.audit-scanner/bin/python"
 
 scan() {
   local profile=$1 requirements=$2 status=0
+  : > "audit-reports/$profile.json"
   "$scanner" -m pip_audit --strict --disable-pip --no-deps \
     --progress-spinner off --format json --requirement "$requirements" \
     --output "audit-reports/$profile.json" 2> "audit-reports/$profile.stderr" || status=$?
@@ -17,6 +20,11 @@ scan() {
   test -s "audit-reports/$profile.json" || return 2
   return "$status"
 }
+
+if [[ "${1:-}" == --strict ]]; then
+  scan "$2" "$3"
+  exit 0
+fi
 
 uv export --locked --dev --extra docs --no-emit-project \
   --output-file audit-reports/candidate-requirements.txt
