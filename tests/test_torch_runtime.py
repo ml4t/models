@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import sys
-import threading
 from dataclasses import dataclass
 
 import pytest
@@ -171,35 +170,23 @@ def test_seed_torch_allows_mps_without_manual_seed() -> None:
     assert torch.seeds == [19]
 
 
-def test_overlapping_lstm_calls_keep_onednn_off_and_restore_it(monkeypatch) -> None:
-    # Without serialization the second call saves "off", the first restores "on" under it,
-    # and the second then leaves oneDNN disabled for the rest of the process.
+@pytest.mark.parametrize("disabled_mode", [torch.no_grad, torch.inference_mode])
+def test_single_sequence_lstm_on_macos_runs_with_thread_local_grad_mode(
+    monkeypatch, disabled_mode
+) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(torch.backends.mkldnn, "enabled", True)
-    first_inside, second_inside, first_done = (threading.Event() for _ in range(3))
-    seen: dict[str, bool] = {}
+    lstm = torch.nn.LSTM(3, 4, batch_first=True).eval()
+    # Computed with gradients enabled, which also works on an affected Mac.
+    expected = lstm(torch.ones(1, 5, 3))[0].detach()
+    grad_modes: list[bool] = []
+    lstm.register_forward_pre_hook(lambda *_: grad_modes.append(torch.is_grad_enabled()))
 
-    def first_lstm(inputs, state):
-        first_inside.set()
-        second_inside.wait(timeout=0.5)
+    with disabled_mode():
+        inputs = torch.ones(1, 5, 3)
+        state = (torch.zeros(1, 1, 4), torch.zeros(1, 1, 4))
+        outputs, (h_n, c_n) = run_lstm(torch, lstm, inputs, state)
+        assert not torch.is_grad_enabled()
 
-    def second_lstm(inputs, state):
-        second_inside.set()
-        first_done.wait(timeout=5)
-        seen["second"] = torch.backends.mkldnn.enabled
-
-    def call(lstm) -> None:
-        with torch.no_grad():
-            run_lstm(torch, lstm, torch.zeros(1, 2, 3), None)
-
-    first = threading.Thread(target=call, args=(first_lstm,))
-    second = threading.Thread(target=call, args=(second_lstm,))
-    first.start()
-    assert first_inside.wait(timeout=5)
-    second.start()
-    first.join(timeout=5)
-    first_done.set()
-    second.join(timeout=5)
-
-    assert seen == {"second": False}
-    assert torch.backends.mkldnn.enabled is True
+    assert grad_modes == [True]
+    assert not any(value.requires_grad for value in (outputs, h_n, c_n))
+    torch.testing.assert_close(outputs, expected)

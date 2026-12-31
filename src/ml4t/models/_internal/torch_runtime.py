@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-import threading
 from typing import Any
-
-_ONEDNN_SWITCH_LOCK = threading.Lock()
 
 
 def import_torch() -> Any:
@@ -24,9 +21,9 @@ def run_lstm(torch: Any, lstm: Any, inputs: Any, state: Any) -> Any:
     """Run a batch-first LSTM, avoiding a oneDNN kernel that is missing on Apple silicon.
 
     Torch 2.16 on macOS raises "could not create a primitive" for a CPU float32 LSTM with batch
-    size 1 and gradients disabled (https://github.com/pytorch/pytorch/issues/210121). The oneDNN
-    switch is process-wide, so it is changed only for that case, restored after the call, and
-    held by one call at a time so that overlapping calls cannot restore each other's value.
+    size 1 and gradients disabled (https://github.com/pytorch/pytorch/issues/210121). With
+    gradients enabled it runs, and grad mode is local to the thread, so that one case is run with
+    gradients enabled and its outputs are detached.
     """
 
     if (
@@ -35,13 +32,10 @@ def run_lstm(torch: Any, lstm: Any, inputs: Any, state: Any) -> Any:
         and inputs.shape[0] == 1
         and not torch.is_grad_enabled()
     ):
-        with _ONEDNN_SWITCH_LOCK:
-            enabled = torch.backends.mkldnn.enabled
-            torch.backends.mkldnn.enabled = False
-            try:
-                return lstm(inputs, state)
-            finally:
-                torch.backends.mkldnn.enabled = enabled
+        with torch.inference_mode(False), torch.enable_grad():
+            # Clones turn inference tensors into tensors that autograd accepts.
+            outputs, (h_n, c_n) = lstm(inputs.clone(), tuple(value.clone() for value in state))
+        return outputs.detach(), (h_n.detach(), c_n.detach())
     return lstm(inputs, state)
 
 
