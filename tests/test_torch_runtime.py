@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 
 import pytest
+import torch
 
-from ml4t.models._internal.torch_runtime import resolve_device, resolve_dtype, seed_torch
+from ml4t.models._internal.torch_runtime import (
+    resolve_device,
+    resolve_dtype,
+    run_lstm,
+    seed_torch,
+)
 
 
 @dataclass(frozen=True)
@@ -161,3 +168,31 @@ def test_seed_torch_allows_mps_without_manual_seed() -> None:
     seed_torch(torch, 19, _FakeDevice("mps"))
 
     assert torch.seeds == [19]
+
+
+@pytest.mark.parametrize("disabled_mode", [torch.no_grad, torch.inference_mode])
+def test_single_sequence_float32_lstm_on_macos_runs_as_a_batch_of_two(
+    monkeypatch, disabled_mode
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(torch.backends.mkldnn, "is_available", lambda: True)
+    torch.manual_seed(0)
+
+    with disabled_mode():
+        # Built inside the mode, as the models build their networks during predict().
+        lstm = torch.nn.LSTM(3, 4, num_layers=2, batch_first=True).eval()
+        inputs = torch.randn(1, 5, 3)
+        state = (torch.randn(2, 1, 4), torch.randn(2, 1, 4))
+        batch_sizes: list[int] = []
+        hook = lstm.register_forward_pre_hook(lambda _, args: batch_sizes.append(len(args[0])))
+        outputs, (h_n, c_n) = run_lstm(torch, lstm, inputs, state)
+        hook.remove()
+        # A batch of two works on an affected Mac, so it serves as the reference.
+        expected, (h_ref, c_ref) = lstm(
+            inputs.repeat(2, 1, 1), tuple(value.repeat(1, 2, 1) for value in state)
+        )
+
+    assert batch_sizes == [2]
+    torch.testing.assert_close(outputs, expected[:1])
+    torch.testing.assert_close(h_n, h_ref[:, :1])
+    torch.testing.assert_close(c_n, c_ref[:, :1])

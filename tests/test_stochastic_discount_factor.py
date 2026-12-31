@@ -80,6 +80,47 @@ def test_stochastic_discount_factor_extracts_weight_state_and_linear_mapping() -
     assert forecast.expected_returns.shape == (3, n_assets)
 
 
+def test_float32_context_model_extracts_on_cpu_after_loading(tmp_path) -> None:
+    # Torch 2.16 on Apple silicon raised "could not create a primitive" here (issue #74).
+    batch = _sdf_batch(7, n_context=2)
+    model = StochasticDiscountFactorModel(
+        StochasticDiscountFactorConfig(
+            state_dim_sdf=2,
+            state_dim_moment=2,
+            hidden_dim=4,
+            n_instruments=2,
+            dropout=0.0,
+            n_epochs_unc=1,
+            n_epochs_moment=1,
+            n_epochs_cond=1,
+            checkpoint_interval=1,
+            dtype="float32",
+        )
+    )
+    model.fit(batch)
+    expected = model.extract(batch, checkpoint=("conditional", 1))
+
+    loaded = StochasticDiscountFactorModel.load(model.save(tmp_path / "sdf.ml4t"), device="cpu")
+
+    np.testing.assert_allclose(
+        loaded.extract(batch, checkpoint=("conditional", 1)).asset_weights,
+        expected.asset_weights,
+    )
+
+    head = StochasticDiscountFactorBetaNetworkHead(
+        StochasticDiscountFactorConfig(
+            beta_state_dim=2,
+            beta_hidden_dim=4,
+            beta_n_epochs=1,
+            beta_checkpoint_interval=1,
+            dropout=0.0,
+            dtype="float32",
+        )
+    )
+    head.fit(expected, batch)
+    assert np.isfinite(head.predict(batch, checkpoint=1).signal_values).all()
+
+
 def test_stochastic_discount_factor_beta_head_returns_signals() -> None:
     rng = np.random.default_rng(11)
     n_periods = 8
@@ -135,7 +176,7 @@ def test_stochastic_discount_factor_beta_head_returns_signals() -> None:
 
 
 def _sdf_batch(
-    seed: int, n_periods: int = 8, n_assets: int = 6, n_features: int = 3
+    seed: int, n_periods: int = 8, n_assets: int = 6, n_features: int = 3, n_context: int = 0
 ) -> CrossSectionBatch:
     rng = np.random.default_rng(seed)
     characteristics = rng.normal(size=(n_periods, n_assets, n_features))
@@ -144,6 +185,7 @@ def _sdf_batch(
     return CrossSectionBatch(
         characteristics=characteristics,
         returns=returns,
+        context_features=rng.normal(size=(n_periods, n_context)) if n_context else None,
         timestamps=tuple(f"2024-{i:02d}" for i in range(1, n_periods + 1)),
         asset_ids=tuple(f"A{i}" for i in range(n_assets)),
     )

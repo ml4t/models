@@ -29,7 +29,12 @@ from ml4t.models._internal.portfolio_validation import (
     validate_portfolio_prediction_batch,
     validate_portfolio_training_batch,
 )
-from ml4t.models._internal.torch_runtime import resolve_device, resolve_dtype, seed_torch
+from ml4t.models._internal.torch_runtime import (
+    resolve_device,
+    resolve_dtype,
+    run_lstm,
+    seed_torch,
+)
 from ml4t.models.configs import DeepPortfolioConfig
 from ml4t.models.portfolio.base import BasePortfolioModel
 from ml4t.models.portfolio.components import (
@@ -161,7 +166,7 @@ class DeepPortfolioPolicy(nn.Module):
             .permute(1, 0, 2)
             .contiguous()
         )
-        hidden, _ = self.lstm(hidden, (h0, c0))
+        hidden, _ = run_lstm(torch, self.lstm, hidden, (h0, c0))
         for block in self.temporal_blocks:
             hidden = block(hidden)
 

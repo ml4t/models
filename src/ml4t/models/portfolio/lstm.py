@@ -29,7 +29,12 @@ from ml4t.models._internal.portfolio_validation import (
     validate_portfolio_prediction_batch,
     validate_portfolio_training_batch,
 )
-from ml4t.models._internal.torch_runtime import resolve_device, resolve_dtype, seed_torch
+from ml4t.models._internal.torch_runtime import (
+    resolve_device,
+    resolve_dtype,
+    run_lstm,
+    seed_torch,
+)
 from ml4t.models.configs import LSTMPortfolioConfig
 from ml4t.models.portfolio.base import BasePortfolioModel
 from ml4t.models.portfolio.components import FiLM, StaticContextEncoder, VariableSelection
@@ -125,7 +130,7 @@ class LSTMPortfolioPolicy(nn.Module):
             .permute(1, 0, 2)
             .contiguous()
         )
-        hidden, _ = self.lstm(hidden, (h0, c0))
+        hidden, _ = run_lstm(torch, self.lstm, hidden, (h0, c0))
         hidden = self.output_norm(hidden)
         weights = torch.tanh(self.output_head(hidden).squeeze(-1))
         weights = weights.reshape(batch_size, n_assets, n_periods).permute(0, 2, 1).contiguous()
