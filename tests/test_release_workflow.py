@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import shutil
@@ -371,9 +372,16 @@ def test_ci_partition_requires_cuda_for_code_on_main_and_releases(
         assert set(result) == {"policy", "docs"}
 
 
-def test_candidate_build_inventory_includes_a_new_backend_requirement(tmp_path, bash_executable):
+@pytest.mark.parametrize("job_name", ["build-candidate", "stable-platform"])
+def test_candidate_build_inventory_includes_a_new_backend_requirement(
+    tmp_path, bash_executable, job_name
+):
+    native = job_name == "stable-platform"
+    requirement = (
+        "typing-extensions>=4.12; sys_platform == 'win32'" if native else "typing-extensions>=4.12"
+    )
     (tmp_path / "pyproject.toml").write_text(
-        '[build-system]\nrequires = ["hatchling", "typing-extensions>=4.12"]\n'
+        f'[build-system]\nrequires = ["hatchling", "{requirement}"]\n'
         'build-backend = "hatchling.build"\n'
         '[project]\nname = "ci-build-probe"\nversion = "0.0.1"\n'
         '[tool.hatch.build.targets.wheel]\npackages = ["src/probe"]\n'
@@ -386,7 +394,11 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(tmp_path, 
     (package / "__init__.py").write_text("")
     (tmp_path / "hatch_build.py").write_text(
         "from hatchling.builders.hooks.plugin.interface import BuildHookInterface\n"
-        "from typing_extensions import override\n"
+        "import sys\n"
+        f"if {native!r} is False or sys.platform == 'win32':\n"
+        "    from typing_extensions import override\n"
+        "else:\n"
+        "    override = lambda method: method\n"
         "class CustomBuildHook(BuildHookInterface):\n"
         "    @override\n"
         "    def initialize(self, version, build_data):\n"
@@ -395,8 +407,10 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(tmp_path, 
     scripts = tmp_path / "scripts" / "ci"
     scripts.mkdir(parents=True)
     shutil.copy2(ROOT / "scripts/ci/candidate.py", scripts / "candidate.py")
-    job = _workflow("ci.yml")["jobs"]["build-candidate"]
-    command = next(step["run"] for step in job["steps"] if step.get("name") == "Build candidate")
+    job = _workflow("ci.yml")["jobs"][job_name]
+    step_name = "Rebuild wheel" if native else "Build candidate"
+    command = next(step["run"] for step in job["steps"] if step.get("name") == step_name)
+    command = command.replace("${{ steps.setup-python.outputs.python-path }}", sys.executable)
     subprocess.run(
         [bash_executable, "-e", "-c", command],
         cwd=tmp_path,
@@ -404,17 +418,27 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(tmp_path, 
         check=True,
     )
 
-    inventory = (tmp_path / "candidate/build-requirements.txt").read_text()
-    assert "typing_extensions==" in inventory or "typing-extensions==" in inventory
+    directory = tmp_path / ("rebuilt" if native else "candidate")
+    inventory = (directory / "build-requirements.txt").read_text()
+    has_extra = "typing_extensions==" in inventory or "typing-extensions==" in inventory
+    assert has_extra == (not native or sys.platform == "win32")
     assert "hatchling==" in inventory
-    assert len(list((tmp_path / "candidate/dist").glob("*.whl"))) == 1
+    assert len(list((directory / "dist").glob("*.whl"))) == 1
 
 
-@pytest.mark.parametrize("document", ["README.md", "docs/getting-started/quickstart.md"])
+@pytest.mark.parametrize(
+    "document",
+    [
+        "README.md",
+        "docs/getting-started/quickstart.md",
+        "docs/user-guide/latent-factor-pipelines.md",
+    ],
+)
 def test_docs_job_rejects_a_broken_executable_example(tmp_path, document, bash_executable):
     for relative in (
         "README.md",
         "docs/getting-started/quickstart.md",
+        "docs/user-guide/latent-factor-pipelines.md",
         "tests/test_release_workflow.py",
         "tests/test_examples.py",
     ):
@@ -449,3 +473,19 @@ def test_docs_job_rejects_a_broken_executable_example(tmp_path, document, bash_e
     subprocess.run(
         [bash_executable, "-e", "-c", command], cwd=tmp_path, env=environment, check=True
     )
+
+
+def test_documented_python_imports_resolve() -> None:
+    for path in [ROOT / "README.md", *(ROOT / "docs").rglob("*.md")]:
+        for source in readme_smoke.extract_python_blocks(path.read_text(encoding="utf-8")):
+            module = ast.parse(source, filename=str(path))
+            for node in ast.walk(module):
+                if isinstance(node, ast.Import | ast.ImportFrom):
+                    imports = ast.Module(body=[node], type_ignores=[])
+                    exec(compile(imports, str(path), "exec"), {})
+
+
+def test_documented_pipeline_composition_executes() -> None:
+    path = ROOT / "docs/user-guide/latent-factor-pipelines.md"
+    for source in readme_smoke.extract_python_blocks(path.read_text(encoding="utf-8")):
+        exec(compile(source, str(path), "exec"), {"__name__": "__main__"})

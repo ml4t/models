@@ -7,12 +7,16 @@ import re
 from pathlib import Path
 
 
+def extract_python_blocks(markdown: str) -> list[str]:
+    return re.findall(r"```python\r?\n(.*?)```", markdown, re.DOTALL)
+
+
 def extract_quick_start(markdown: str) -> str:
     _, marker, remainder = markdown.partition("## Quick Start")
     if not marker:
         raise ValueError("README has no Quick Start section")
     section = remainder.partition("\n## ")[0]
-    blocks = re.findall(r"```python\r?\n(.*?)```", section, re.DOTALL)
+    blocks = extract_python_blocks(section)
     if not blocks:
         raise ValueError("README Quick Start has no Python example")
     return blocks[0]

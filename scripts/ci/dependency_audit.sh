@@ -2,16 +2,16 @@
 set -euo pipefail
 
 mkdir -p audit-reports
-if [[ ! -x .audit-scanner/bin/python ]]; then
-  uv venv .audit-scanner --python "$UV_PYTHON"
-  uv pip install --python .audit-scanner/bin/python pip-audit
+scanner="$PWD/.venv-audit-scanner"
+if [[ ! -d "$scanner" ]]; then
+  uv venv "$scanner" --python "$UV_PYTHON"
+  uv pip install --python "$scanner" pip-audit
 fi
-scanner="$PWD/.audit-scanner/bin/python"
 
 scan() {
   local profile=$1 requirements=$2 status=0
   : > "audit-reports/$profile.json"
-  "$scanner" -m pip_audit --strict --disable-pip --no-deps \
+  uv run --no-project --python "$scanner" python -m pip_audit --strict --disable-pip --no-deps \
     --progress-spinner off --format json --requirement "$requirements" \
     --output "audit-reports/$profile.json" 2> "audit-reports/$profile.stderr" || status=$?
   printf '%s\n' "$status" > "audit-reports/$profile.status"
@@ -30,7 +30,8 @@ uv export --locked --dev --extra docs --no-emit-project \
   --output-file audit-reports/candidate-requirements.txt
 candidate_status=0
 scan candidate audit-reports/candidate-requirements.txt || candidate_status=$?
-if [[ -n "$RELEASE_VERSION" || "$GITHUB_EVENT_NAME" != pull_request && "$GITHUB_EVENT_NAME" != push ]]; then
+if [[ -n "$RELEASE_VERSION" || "$GITHUB_EVENT_NAME" != pull_request && "$GITHUB_EVENT_NAME" != push || \
+      "$GITHUB_EVENT_NAME" == push && "${BASE_SHA:-}" == 0000000000000000000000000000000000000000 ]]; then
   test "$candidate_status" = 0
 else
   uv export --project .audit-base --locked --dev --extra docs --no-emit-project \

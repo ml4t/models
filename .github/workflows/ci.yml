@@ -19,8 +19,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
 env:
   PYTHON_VERSION: "3.12"
@@ -200,6 +200,8 @@ jobs:
           uv run pytest --no-cov -q
           tests/test_release_workflow.py::test_readme_quick_start_is_an_executable_installed_package_contract
           tests/test_examples.py::test_documented_quickstart_executes
+          tests/test_release_workflow.py::test_documented_python_imports_resolve
+          tests/test_release_workflow.py::test_documented_pipeline_composition_executes
 
   build-candidate:
     if: needs.policy.outputs.docs_only != 'true'
@@ -304,16 +306,30 @@ jobs:
 
       - name: Rebuild wheel
         run: >-
-          uv build --wheel --out-dir rebuilt-dist
+          uv run python scripts/ci/candidate.py build rebuilt --wheel
           --python "${{ steps.setup-python.outputs.python-path }}"
 
+      - name: Audit native build dependencies strictly
+        shell: bash
+        run: bash scripts/ci/dependency_audit.sh --strict build rebuilt/build-requirements.txt
+
+      - name: Retain native build audit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-build-audit-${{ matrix.os }}-${{ matrix.python-version }}
+          path: |
+            rebuilt/build-requirements.*
+            audit-reports/
+          if-no-files-found: error
+
       - name: Verify platform-independent wheel contents
-        run: python scripts/ci/candidate.py compare-wheel candidate rebuilt-dist
+        run: python scripts/ci/candidate.py compare-wheel candidate rebuilt/dist
 
       - name: Verify byte-identical canonical wheel
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: >-
-          python scripts/ci/candidate.py compare-wheel candidate rebuilt-dist
+          python scripts/ci/candidate.py compare-wheel candidate rebuilt/dist
           --require-byte-identical
 
       - name: Test installed candidate
@@ -354,7 +370,7 @@ jobs:
           persist-credentials: false
 
       - name: Check trusted baseline identity
-        if: inputs.release_version == '' && (github.event_name == 'pull_request' || github.event_name == 'push')
+        if: inputs.release_version == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'))
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
@@ -362,7 +378,7 @@ jobs:
           [[ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.release_version == '' && (github.event_name == 'pull_request' || github.event_name == 'push')
+        if: inputs.release_version == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'))
         with:
           ref: ${{ github.event.pull_request.base.sha || github.event.before }}
           path: .audit-base
@@ -372,6 +388,7 @@ jobs:
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
           RELEASE_VERSION: ${{ inputs.release_version }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: bash scripts/ci/dependency_audit.sh
 
       - name: Audit default runtime and build dependencies strictly

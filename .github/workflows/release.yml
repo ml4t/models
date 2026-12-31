@@ -65,6 +65,7 @@ jobs:
     uses: ml4t/ecosystem/.github/workflows/qualify-library.yml@19a357686bb16cd8b1c2ec7366582f5d47136f57 # decision 0022
     with:
       profile: native-release
+      candidate-version: ${{ needs.validate.outputs.version }}
       import-package: ml4t.models
       prerelease-test-paths: >-
         ["tests/test_configs.py", "tests/test_forecasters.py", "tests/test_integration_data.py",

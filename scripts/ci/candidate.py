@@ -17,7 +17,7 @@ from typing import Any
 SCHEMA_VERSION = 1
 
 
-def build(candidate_dir: Path, python: str) -> None:
+def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None:
     """Build with the declared build environment and retain its resolved audit inventory."""
     candidate_dir.mkdir(parents=True, exist_ok=True)
     requirements = candidate_dir / "build-requirements.in"
@@ -34,6 +34,7 @@ def build(candidate_dir: Path, python: str) -> None:
             [
                 "uv",
                 "build",
+                *(["--wheel"] if wheel_only else []),
                 "--no-build-isolation",
                 "--python",
                 environment,
@@ -244,6 +245,7 @@ def _parser() -> argparse.ArgumentParser:
     build_parser = subparsers.add_parser("build")
     build_parser.add_argument("candidate_dir", type=Path)
     build_parser.add_argument("--python", default=sys.executable)
+    build_parser.add_argument("--wheel", action="store_true")
 
     create_parser = subparsers.add_parser("create")
     create_parser.add_argument("candidate_dir", type=Path)
@@ -266,7 +268,7 @@ def _parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = _parser().parse_args()
     if args.command == "build":
-        build(args.candidate_dir, args.python)
+        build(args.candidate_dir, args.python, wheel_only=args.wheel)
     elif args.command == "create":
         create(args.candidate_dir, args.commit_sha, args.git_tree)
     elif args.command == "verify":
