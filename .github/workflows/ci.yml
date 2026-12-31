@@ -343,7 +343,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ml4t/ecosystem
-          ref: 6a956c999a4e332f0d258cb474ffa841d74cd33e # decision 0021
+          ref: 611285d05560e90341d069ffaf377f20b897395d # decision 0021, advisory consistency repair
           path: .ci-policy
           persist-credentials: false
 
@@ -377,7 +377,7 @@ jobs:
           wheel="$(find candidate/dist -name '*.whl' -print -quit)"
           uv venv .audit-runtime --python "$UV_PYTHON"
           uv pip install --python .audit-runtime/bin/python "$wheel"
-          uv pip freeze --python .audit-runtime/bin/python | sed '/^ml4t-models==/d' > audit-reports/runtime-requirements.txt
+          uv pip freeze --python .audit-runtime/bin/python --exclude ml4t-models > audit-reports/runtime-requirements.txt
           uv venv .audit-build --python "$UV_PYTHON"
           uv pip install --python .audit-build/bin/python hatchling
           uv pip freeze --python .audit-build/bin/python > audit-reports/build-requirements.txt

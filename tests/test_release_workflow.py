@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -287,16 +289,31 @@ def test_uv_locked_sync_supports_the_no_sources_policy() -> None:
     assert result.returncode == 0, result.stderr
 
 
+@pytest.fixture
+def bash_executable() -> str:
+    if sys.platform == "win32":
+        git = shutil.which("git")
+        assert git is not None, "Git for Windows is required for workflow shell checks"
+        bash = Path(git).resolve().parent.parent / "bin" / "bash.exe"
+        assert bash.is_file(), f"Git Bash is missing: {bash}"
+        return str(bash)
+    bash = shutil.which("bash")
+    assert bash is not None, "Bash is required for workflow shell checks"
+    return bash
+
+
 @pytest.mark.parametrize(
     ("event", "version", "count"),
     [("pull_request", "", 3), ("schedule", "", 5), ("workflow_call", "0.2.0", 9)],
 )
-def test_ci_matrix_executes_the_required_cadence(tmp_path, event, version, count) -> None:
+def test_ci_matrix_executes_the_required_cadence(
+    tmp_path, event, version, count, bash_executable
+) -> None:
     job = _workflow("ci.yml")["jobs"]["policy"]
     command = next(step["run"] for step in job["steps"] if step.get("id") == "matrix")
     output = tmp_path / "outputs"
     subprocess.run(
-        ["bash", "-e", "-c", command],
+        [bash_executable, "-e", "-c", command],
         env={
             **os.environ,
             "RELEASE": version,
@@ -328,7 +345,7 @@ def test_ci_matrix_executes_the_required_cadence(tmp_path, event, version, count
     ],
 )
 def test_ci_partition_requires_cuda_for_code_on_main_and_releases(
-    event, version, docs, cuda_required
+    event, version, docs, cuda_required, bash_executable
 ) -> None:
     job = _workflow("ci.yml")["jobs"]["qualify"]
     command = next(
@@ -338,7 +355,7 @@ def test_ci_partition_requires_cuda_for_code_on_main_and_releases(
     selection = command.split("python .ci-policy")[0]
     selection += 'printf "%s\\n" "${required[@]}"'
     result = subprocess.check_output(
-        ["bash", "-e", "-c", selection],
+        [bash_executable, "-e", "-c", selection],
         text=True,
         env={
             **os.environ,
