@@ -140,6 +140,14 @@ resolve() {
   fi
 }
 
+copy_candidate_inventory() {
+  [[ "${CANDIDATE_AVAILABLE:-true}" == true ]] || {
+    printf 'Candidate preparation did not succeed; inventory cannot be consumed\n' >&2
+    return 2
+  }
+  cp "$@"
+}
+
 printf '%s\n' "${BASE_SHA:-}" > audit-reports/trusted-base.sha
 candidate_profile=candidate
 base_profile=base
@@ -151,7 +159,7 @@ if [[ "${1:-}" == --optional ]]; then
   base_profile="$2-base"
   decision="$2-decision"
   : > "audit-reports/$candidate_profile.json"
-  record_resolution "$candidate_profile" cp "$3" "audit-reports/$candidate_profile-requirements.txt" || candidate_status=$?
+  record_resolution "$candidate_profile" copy_candidate_inventory "$3" "audit-reports/$candidate_profile-requirements.txt" || candidate_status=$?
 else
   : > "audit-reports/$candidate_profile.json"
   resolve candidate . || candidate_status=$?
@@ -166,7 +174,10 @@ if [[ -n "$RELEASE_VERSION" || "$GITHUB_EVENT_NAME" != pull_request && "$GITHUB_
 else
   [[ "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && \
      "${BASE_SHA:-}" != 0000000000000000000000000000000000000000 ]] || {
-    printf 'Missing or invalid trusted baseline SHA; comparison cannot proceed\n' >&2
+    : > "audit-reports/$decision.jsonl"
+    printf 'Missing or invalid trusted baseline SHA; comparison cannot proceed\n' > "audit-reports/$decision.stderr"
+    printf '2\n' > "audit-reports/$decision.status"
+    cat "audit-reports/$decision.stderr" >&2
     exit 2
   }
   : > "audit-reports/$base_profile.json"

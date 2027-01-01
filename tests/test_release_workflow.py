@@ -458,6 +458,11 @@ def test_ci_partition_requires_cuda_for_code_on_main_and_releases(
     )
     needs = {name: {"result": "skipped" if docs == "true" else "success"} for name in code}
     needs["policy"] = {"result": "success"}
+    needs["audit-baseline"] = {
+        "result": "success"
+        if docs != "true" and not version and event in {"pull_request", "push"}
+        else "skipped"
+    }
     needs["cuda-qualification"] = {"result": "success" if cuda_required else "skipped"}
     if docs_result != "missing":
         needs["docs"] = {"result": docs_result}
@@ -2489,3 +2494,181 @@ def test_develop_audit_baseline_stays_pinned_when_main_advances(tmp_path, bash_e
         text=True,
     )
     assert result.returncode == 2, "invalid retained identity must not silently select a new base"
+
+
+@pytest.mark.parametrize("failure", ["install", "render", "execute"])
+def test_core_contracts_and_typing_survive_a_failed_quickstart(candidate_dir, tmp_path, failure):
+    from scripts.ci import candidate
+
+    _copy_source_and_installed_inputs(candidate_dir, tmp_path)
+    marker = tmp_path / "core-contracts-executed.txt"
+    types_marker = tmp_path / "core-consumer-typing-executed.txt"
+    test = tmp_path / "tests/test_types.py"
+    test.write_text(
+        test.read_text() + "\ndef test_record_core_contract_execution():\n"
+        "    import sys\n    from pathlib import Path\n"
+        f"    if Path(sys.prefix).name == 'core':\n        Path({str(marker)!r}).write_text('complete')\n"
+    )
+    producer = tmp_path / "scripts/ci/test_wheel.py"
+    original = producer.read_text()
+    producer.write_text(
+        original.replace(
+            "    _check_consumer_types(test_python, consumer, root)",
+            "    _check_consumer_types(test_python, consumer, root)\n"
+            f"    if mode == 'core':\n        Path({str(types_marker)!r}).write_text('complete')",
+            1,
+        )
+    )
+    project = tmp_path / "pyproject.toml"
+    readme = tmp_path / "README.md"
+    config = tmp_path / "mkdocs.yml"
+    originals = {path: path.read_text() for path in (project, readme, config)}
+    settings = {**os.environ, "UV_PYTHON": sys.executable}
+
+    def build():
+        subprocess.run(
+            [
+                sys.executable,
+                "scripts/ci/candidate.py",
+                "build",
+                "candidate",
+                "--python",
+                sys.executable,
+            ],
+            cwd=tmp_path,
+            env=settings,
+            check=True,
+        )
+        candidate.create(tmp_path / "candidate", commit_sha="a" * 40, git_tree="b" * 40)
+        candidate.verify(tmp_path / "candidate", expected_commit="a" * 40)
+
+    if failure == "install":
+        project.write_text(
+            originals[project].replace("docs = [", 'docs = ["missing-ci-renderer-probe==0",', 1)
+        )
+        build()
+    elif failure == "render":
+        config.write_text(
+            originals[config].replace(
+                "markdown_extensions:", "markdown_extensions:\n  - missing_ci_renderer_extension", 1
+            )
+        )
+    else:
+        readme.write_text(
+            originals[readme].replace(
+                "```python\n", "```python\nimport missing_core_quickstart_dependency\n", 1
+            )
+        )
+    command = [
+        sys.executable,
+        "scripts/ci/test_wheel.py",
+        "candidate",
+        "--python-version",
+        sys.executable,
+        "--mode",
+        "core",
+        "--audit-dir",
+        "audit-reports",
+    ]
+    result = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    (tmp_path / "quickstart-failure.stdout").write_text(result.stdout)
+    (tmp_path / "quickstart-failure.stderr").write_text(result.stderr)
+    assert result.returncode != 0, "a broken quickstart must remain blocking"
+    assert marker.is_file(), "quickstart failure suppressed core API contracts"
+    assert types_marker.is_file(), "quickstart failure suppressed consumer typing"
+    for path, contents in originals.items():
+        path.write_text(contents)
+    if failure == "install":
+        build()
+    result = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    (tmp_path / "quickstart-corrected.stdout").write_text(result.stdout)
+    (tmp_path / "quickstart-corrected.stderr").write_text(result.stderr)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("job", ["stable-platform", "mps-smoke", "cuda-qualification"])
+def test_optional_baseline_is_scanned_after_candidate_preparation_failure(
+    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit, job
+):
+    from scripts.ci import candidate
+
+    _copy_audit_inputs(candidate_dir, tmp_path)
+    policy = tmp_path / ".audit-policy/scripts"
+    policy.mkdir(parents=True)
+    shutil.copy2(pinned_dependency_audit, policy / "dependency_audit.py")
+    baseline = tmp_path / ".audit-base"
+    baseline.mkdir()
+    (baseline / "pyproject.toml").write_text(
+        '[project]\nname="ml4t-models"\nversion="0.0.0"\n'
+        f'dependencies=["numpy=={np.__version__}"]\n'
+        "[project.optional-dependencies]\nall=[]\n"
+    )
+    runtime = tmp_path / "runtime"
+    subprocess.run(["uv", "venv", str(runtime), "--python", sys.executable], check=True)
+    subprocess.run(
+        ["uv", "pip", "install", "--python", str(runtime), f"numpy=={np.__version__}"], check=True
+    )
+    reports = tmp_path / "audit-reports"
+    requirements = reports / "runtime-all-requirements.txt"
+    candidate.freeze_requirements(requirements, str(runtime))
+    command = next(
+        step["run"]
+        for step in _workflow("ci.yml")["jobs"][job]["steps"]
+        if step.get("name")
+        in {"Audit installed optional runtime", "Audit installed optional hardware runtime"}
+    )
+    settings = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "RELEASE_VERSION": "",
+        "BASE_SHA": "a" * 40,
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/73/merge",
+        "CANDIDATE_AVAILABLE": "true",
+        "HARDWARE_ENVIRONMENT": str(tmp_path / "missing-runtime"),
+    }
+    if job == "stable-platform":
+        invalid_identity = subprocess.run(
+            [
+                sys.executable,
+                "scripts/ci/candidate.py",
+                "verify",
+                "candidate",
+                "--expected-commit",
+                "f" * 40,
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+        assert invalid_identity.returncode != 0
+        settings["CANDIDATE_AVAILABLE"] = "false"
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=settings,
+        capture_output=True,
+        text=True,
+    )
+    (reports / "candidate-preparation-failure.stdout").write_text(result.stdout)
+    (reports / "candidate-preparation-failure.stderr").write_text(result.stderr)
+    assert result.returncode == 2, result.stdout + result.stderr
+    base = reports / "runtime-all-base.json"
+    assert base.is_file(), "candidate preparation failure suppressed the trusted baseline scan"
+    assert json.loads(base.read_text())["dependencies"]
+    assert (reports / "runtime-all-base.status").read_text().strip() == "0"
+    assert (reports / "runtime-all-decision.status").read_text().strip() == "2"
+    candidate_report = reports / "runtime-all-candidate.json"
+    assert candidate_report.read_text().strip() == "", (
+        "failed preparation reused stale candidate inputs"
+    )
+    candidate.verify(tmp_path / "candidate", expected_commit="a" * 40)
+    settings.update({"CANDIDATE_AVAILABLE": "true", "HARDWARE_ENVIRONMENT": str(runtime)})
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=settings,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -197,6 +197,41 @@ def test_wheel(
         raise failures[0]
 
 
+def _core_quickstarts(root: Path, wheel: Path, python: Path, audit_dir: Path | None) -> None:
+    inventory_failure = None
+    _core_smoke(python)
+    blocks = root / "readme-blocks.json"
+    script = str(Path(__file__).with_name("readme_smoke.py").resolve())
+    renderer = _new_venv(root, "renderer", "3.12")
+    renderer_inventory = (
+        audit_dir / "tooling/test-tools-renderer-requirements.txt"
+        if audit_dir is not None
+        else root / "test-tools-renderer-requirements.txt"
+    )
+    try:
+        _run(["uv", "pip", "install", "--python", str(renderer), f"{wheel}[docs]"])
+    finally:
+        try:
+            _inventory(renderer, renderer_inventory)
+        except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+            inventory_failure = inventory_failure or error
+            print(f"renderer inventory failed: {error}", file=sys.stderr)
+    _run(
+        [
+            str(renderer),
+            "-I",
+            script,
+            "--readme",
+            str(Path("README.md").resolve()),
+            "--write-blocks",
+            str(blocks),
+        ]
+    )
+    _run([str(python), "-I", script, "--blocks", str(blocks)])
+    if inventory_failure is not None:
+        raise inventory_failure
+
+
 def _test_profile(
     root: Path, wheel: Path, python_version: str, mode: str, audit_dir: Path | None
 ) -> None:
@@ -215,36 +250,13 @@ def _test_profile(
     except (subprocess.CalledProcessError, RuntimeError) as error:
         inventory_failure = error
         print(f"{mode} runtime inventory failed: {error}", file=sys.stderr)
+    quickstart_failure = None
     if mode == "core":
-        _core_smoke(python)
-        blocks = root / "readme-blocks.json"
-        script = str(Path(__file__).with_name("readme_smoke.py").resolve())
-        renderer = _new_venv(root, "renderer", "3.12")
-        renderer_inventory = (
-            audit_dir / "tooling/test-tools-renderer-requirements.txt"
-            if audit_dir is not None
-            else root / "test-tools-renderer-requirements.txt"
-        )
         try:
-            _run(["uv", "pip", "install", "--python", str(renderer), f"{wheel}[docs]"])
-        finally:
-            try:
-                _inventory(renderer, renderer_inventory)
-            except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
-                inventory_failure = inventory_failure or error
-                print(f"renderer inventory failed: {error}", file=sys.stderr)
-        _run(
-            [
-                str(renderer),
-                "-I",
-                script,
-                "--readme",
-                str(Path("README.md").resolve()),
-                "--write-blocks",
-                str(blocks),
-            ]
-        )
-        _run([str(python), "-I", script, "--blocks", str(blocks)])
+            _core_quickstarts(root, wheel, python, audit_dir)
+        except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+            quickstart_failure = error
+            print(f"core quickstart failed: {error}", file=sys.stderr)
     _run(
         [
             "uv",
@@ -278,6 +290,8 @@ def _test_profile(
     _test_contracts(python, root, mode)
     if inventory_failure is not None:
         raise inventory_failure
+    if quickstart_failure is not None:
+        raise quickstart_failure
 
 
 def _test_contracts(test_python: Path, root: Path, mode: str) -> None:
