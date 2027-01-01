@@ -481,25 +481,34 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(
     assert len(list((directory / "dist").glob("*.whl"))) == 1
 
 
-def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(tmp_path, bash_executable):
+@pytest.mark.parametrize("exact_pins", [False, True])
+def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(
+    tmp_path, bash_executable, exact_pins
+):
+    sdist_requirement = "typing-extensions==4.16.0" if exact_pins else "typing-extensions>=4.12"
+    wheel_requirement = (
+        "typing-extensions==4.12.2" if exact_pins else "typing-extensions>=4.12,<4.13"
+    )
     (tmp_path / "pyproject.toml").write_text(
         '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
         '[project]\nname="ci-build-phase-probe"\nversion="0.0.1"\n'
         '[tool.hatch.build.targets.wheel]\npackages=["src/probe"]\n'
         '[tool.hatch.build.targets.sdist]\ninclude=["src", "hatch_build.py", "pyproject.toml"]\n'
         '[tool.hatch.build.targets.sdist.hooks.custom]\npath="hatch_build.py"\n'
-        'dependencies=["typing-extensions>=4.12"]\n'
+        f'dependencies=["{sdist_requirement}", "editables==0.5"]\n'
         '[tool.hatch.build.targets.wheel.hooks.custom]\npath="hatch_build.py"\n'
-        'dependencies=["typing-extensions>=4.12,<4.13"]\n'
+        f'dependencies=["{wheel_requirement}"]\n'
     )
     package = tmp_path / "src/probe"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("")
     (tmp_path / "hatch_build.py").write_text(
         "from importlib.metadata import version\n"
+        "from importlib.util import find_spec\n"
         "from hatchling.builders.hooks.plugin.interface import BuildHookInterface\n"
         "class CustomBuildHook(BuildHookInterface):\n"
         "    def initialize(self, version_name, build_data):\n"
+        "        assert (find_spec('editables') is not None) == (self.target_name == 'sdist')\n"
         "        print('BUILD-PHASE=' + self.target_name + ':' + version('typing_extensions'))\n"
     )
     scripts = tmp_path / "scripts/ci"
@@ -539,6 +548,7 @@ def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(tmp_path,
             item["name"].replace("_", "-"): item["version"] for item in report["dependencies"]
         }
         assert dependencies["typing-extensions"] == versions[target]
+        assert ("editables" in dependencies) == (target == "sdist")
 
 
 @pytest.fixture
@@ -1182,12 +1192,15 @@ def test_prerelease_candidate_executes_installed_integration_contracts(
     assert (reports / "runtime-core.status").read_text().strip() == "0"
 
 
-@pytest.mark.parametrize("job_name", ["stable-platform", "mps-smoke", "cuda-qualification"])
+@pytest.mark.parametrize(
+    "job_name", ["stable-platform", "mps-smoke", "cuda-qualification", "python-prerelease"]
+)
 def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_findings(
     candidate_dir, tmp_path, bash_executable, pinned_dependency_audit, job_name
 ):
     from scripts.ci import candidate
 
+    profile = "runtime-integration" if job_name == "python-prerelease" else "runtime-all"
     interpreter = subprocess.check_output(["uv", "python", "find", "3.12"], text=True).strip()
     scripts = tmp_path / "scripts/ci"
     scripts.mkdir(parents=True)
@@ -1213,7 +1226,7 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
         check=True,
     )
     reports = tmp_path / "audit-reports"
-    candidate.freeze_requirements(reports / "runtime-all-requirements.txt", str(environment))
+    candidate.freeze_requirements(reports / f"{profile}-requirements.txt", str(environment))
     core = tmp_path / "core"
     subprocess.run(["uv", "venv", str(core), "--python", interpreter], check=True)
     subprocess.run(["uv", "pip", "install", "--python", str(core), "numpy<2.6"], check=True)
@@ -1223,6 +1236,7 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
     metadata = (
         '[project]\nname="ml4t-models"\nversion="0.0.0"\ndependencies=["numpy<2.6"]\n'
         '[project.optional-dependencies]\nall=["Jinja2==3.1.5", "htmlmin==0.1.12"]\n'
+        'integration=["Jinja2==3.1.5", "htmlmin==0.1.12"]\n'
         '[build-system]\nrequires=[]\nbuild-backend="unavailable_backend_must_not_execute"\n'
     )
     baseline.write_text(metadata)
@@ -1237,6 +1251,9 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
             "Audit installed hardware runtime strictly",
             "Audit hardware core runtime strictly",
             "Audit installed optional hardware runtime",
+            "Audit prerelease core runtime strictly",
+            "Audit prerelease integration runtime strictly",
+            "Audit prerelease optional integration runtime",
         }
     )
     env = {
@@ -1262,12 +1279,12 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
         assert result.returncode == expected, result.stdout + result.stderr
 
     audit(0)
-    decision = (reports / "runtime-all-decision.jsonl").read_text()
+    decision = (reports / f"{profile}-decision.jsonl").read_text()
     assert "report: existing optional finding" in decision
     assert '"package": "jinja2"' in decision
     baseline.write_text(metadata.replace("3.1.5", "3.1.6"))
     audit(1)
-    assert "block: new finding" in (reports / "runtime-all-decision.jsonl").read_text()
+    assert "block: new finding" in (reports / f"{profile}-decision.jsonl").read_text()
     baseline.write_text(metadata)
     env["RELEASE_VERSION"] = "0.1.6"
     audit(1)
@@ -1286,5 +1303,5 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
     )
     audit(2)
     assert not marker.exists()
-    diagnostic = (reports / "runtime-all-base-resolution.stderr").read_text()
+    diagnostic = (reports / f"{profile}-base-resolution.stderr").read_text()
     assert "requires static dependency metadata" in diagnostic

@@ -519,6 +519,28 @@ jobs:
           python scripts/ci/candidate.py verify candidate
           --expected-commit "${{ github.sha }}"
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 611285d05560e90341d069ffaf377f20b897395d # decision 0021, advisory consistency repair
+          path: .audit-policy
+          persist-credentials: false
+
+      - name: Select trusted contributor baseline
+        id: audit-base
+        if: ${{ !cancelled() && inputs.release_version == '' && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci/dependency_audit.sh --base
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !cancelled() && steps.audit-base.outputs.sha != '' && steps.audit-base.outputs.sha != '0000000000000000000000000000000000000000' }}
+        with:
+          ref: ${{ steps.audit-base.outputs.sha }}
+          path: .audit-base
+          persist-credentials: false
+
       - name: Test installed core and integration candidate
         shell: bash
         run: >-
@@ -534,12 +556,14 @@ jobs:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: bash scripts/ci/dependency_audit.sh --strict runtime-core audit-reports/runtime-core-requirements.txt
 
-      - name: Audit prerelease integration runtime strictly
+      - name: Audit prerelease optional integration runtime
         if: ${{ !cancelled() }}
         shell: bash
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
-        run: bash scripts/ci/dependency_audit.sh --strict runtime-integration audit-reports/runtime-integration-requirements.txt
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          BASE_SHA: ${{ steps.audit-base.outputs.sha }}
+        run: bash scripts/ci/dependency_audit.sh --optional runtime-integration audit-reports/runtime-integration-requirements.txt
 
       - name: Retain prerelease runtime audit
         if: always()
@@ -575,6 +599,20 @@ jobs:
           name: release-candidate
           path: candidate
 
+      - name: Verify candidate identity
+        run: >-
+          python scripts/ci/candidate.py verify candidate
+          --expected-commit "${{ github.sha }}"
+
+      - name: Install candidate
+        id: install-candidate
+        run: |
+          bash scripts/ci/dependency_audit.sh --resolve runtime bash -e -c '
+            wheel="$(find candidate/dist -name "*.whl" -print -quit)"
+            uv venv .mps-venv --python "$1"
+            uv pip install --python .mps-venv "${wheel}[all]"
+          ' resolve "${{ steps.setup-python.outputs.python-path }}"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ml4t/ecosystem
@@ -596,14 +634,6 @@ jobs:
           ref: ${{ steps.audit-base.outputs.sha }}
           path: .audit-base
           persist-credentials: false
-
-      - name: Install candidate
-        run: |
-          bash scripts/ci/dependency_audit.sh --resolve runtime bash -e -c '
-            wheel="$(find candidate/dist -name "*.whl" -print -quit)"
-            uv venv .mps-venv --python "$1"
-            uv pip install --python .mps-venv "${wheel}[all]"
-          ' resolve "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Audit hardware core runtime strictly
         if: ${{ !cancelled() }}
@@ -643,11 +673,14 @@ jobs:
           if-no-files-found: error
 
       - name: Qualify public neural workflows on MPS
+        id: hardware
+        if: ${{ !cancelled() && steps.install-candidate.outcome == 'success' }}
         run: >-
           .mps-venv/bin/python scripts/ci/hardware_qualification.py
           --device mps --output mps-qualification.json
 
       - name: Upload MPS evidence
+        if: ${{ !cancelled() && steps.hardware.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mps-qualification
@@ -692,6 +725,15 @@ jobs:
           python scripts/ci/candidate.py verify candidate
           --expected-commit "${{ github.sha }}"
 
+      - name: Install candidate
+        id: install-candidate
+        run: |
+          bash scripts/ci/dependency_audit.sh --resolve runtime bash -e -c '
+            wheel="$(find candidate/dist -name "*.whl" -print -quit)"
+            uv venv .cuda-venv --python "$1"
+            uv pip install --python .cuda-venv "${wheel}[all]"
+          ' resolve "${{ steps.setup-python.outputs.python-path }}"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ml4t/ecosystem
@@ -713,14 +755,6 @@ jobs:
           ref: ${{ steps.audit-base.outputs.sha }}
           path: .audit-base
           persist-credentials: false
-
-      - name: Install candidate
-        run: |
-          bash scripts/ci/dependency_audit.sh --resolve runtime bash -e -c '
-            wheel="$(find candidate/dist -name "*.whl" -print -quit)"
-            uv venv .cuda-venv --python "$1"
-            uv pip install --python .cuda-venv "${wheel}[all]"
-          ' resolve "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Audit hardware core runtime strictly
         if: ${{ !cancelled() }}
@@ -760,6 +794,8 @@ jobs:
           if-no-files-found: error
 
       - name: Qualify public neural workflows on CUDA
+        id: hardware
+        if: ${{ !cancelled() && steps.install-candidate.outcome == 'success' }}
         run: >-
           .cuda-venv/bin/python scripts/ci/hardware_qualification.py
           --device cuda
@@ -768,6 +804,8 @@ jobs:
           --output cuda-qualification.json
 
       - name: Run repeated Chapter 14 profiles
+        id: profiles
+        if: ${{ !cancelled() && steps.hardware.outcome == 'success' }}
         run: |
           for repetition in 1 2 3; do
             .cuda-venv/bin/python scripts/ci/performance_qualification.py \
@@ -783,18 +821,21 @@ jobs:
           done
 
       - name: Check performance and replay limits
+        if: ${{ !cancelled() && steps.profiles.outcome == 'success' }}
         run: >-
           .cuda-venv/bin/python scripts/ci/check_performance.py
           --records performance-1.json performance-2.json performance-3.json
           --arrays performance-1.npz performance-2.npz performance-3.npz
 
       - name: Check scaling stability and replay limits
+        if: ${{ !cancelled() && steps.profiles.outcome == 'success' }}
         run: >-
           .cuda-venv/bin/python scripts/ci/check_performance.py
           --records scaling-1.json scaling-2.json scaling-3.json
           --arrays scaling-1.npz scaling-2.npz scaling-3.npz
 
       - name: Upload CUDA and performance evidence
+        if: ${{ !cancelled() && steps.hardware.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cuda-performance-qualification

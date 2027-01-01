@@ -97,8 +97,8 @@ resolve_contributor() {
   uv pip freeze --python "$project/.venv" --exclude ml4t-models > "audit-reports/$profile-requirements.txt"
 }
 
-resolve_runtime_all() {
-  local project=$1 profile=$2
+resolve_optional() {
+  local project=$1 profile=$2 extra=$3
   python - "$project/pyproject.toml" <<'PYTHON' || return "$?"
 import sys, tomllib
 from pathlib import Path
@@ -107,15 +107,17 @@ project = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["project"
 if {"dependencies", "optional-dependencies"}.intersection(project.get("dynamic", [])):
     raise ValueError("Trusted-base dependency auditing requires static dependency metadata")
 PYTHON
-  uv pip compile "$project/pyproject.toml" --extra all \
+  uv pip compile "$project/pyproject.toml" --extra "$extra" \
     --python "$UV_PYTHON" --no-annotate --no-header \
     --output-file "audit-reports/$profile-requirements.txt"
 }
 
 resolve() {
   local profile=$1 project=$2
-  if [[ "$profile" == runtime-all-base ]]; then
-    record_resolution "$profile" resolve_runtime_all "$project" "$profile"
+  if [[ "$profile" == runtime-all-base || "$profile" == runtime-integration-base ]]; then
+    local extra=${profile#runtime-}
+    extra=${extra%-base}
+    record_resolution "$profile" resolve_optional "$project" "$profile" "$extra"
   else
     record_resolution "$profile" resolve_contributor "$profile" "$project"
   fi
@@ -125,7 +127,7 @@ candidate_profile=candidate
 base_profile=base
 decision=decision
 if [[ "${1:-}" == --optional ]]; then
-  [[ "$2" == runtime-all ]]
+  [[ "$2" == runtime-all || "$2" == runtime-integration ]]
   candidate_profile="$2-candidate"
   base_profile="$2-base"
   decision="$2-decision"

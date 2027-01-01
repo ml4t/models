@@ -38,8 +38,7 @@ def _install_build_requirements(
 ) -> None:
     metadata = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))
     declared = metadata["build-system"]["requires"]
-    previous = requirements.read_text(encoding="utf-8") if requirements.exists() else ""
-    requirements.write_text(previous + "\n".join(["pyproject-hooks", *declared]) + "\n")
+    requirements.write_text("\n".join(["pyproject-hooks", *declared]) + "\n")
     install = ["uv", "pip", "install", "--python", environment, "-r", str(requirements)]
     subprocess.run(install, check=True)
     freeze_requirements(
@@ -78,36 +77,35 @@ def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None
     """Build and audit the actual environment, including PEP 517 hook requirements."""
     candidate_dir = candidate_dir.resolve()
     candidate_dir.mkdir(parents=True, exist_ok=True)
-    requirements = candidate_dir / "build-requirements.in"
-    requirements.write_text("", encoding="utf-8")
     source = Path.cwd()
     with tempfile.TemporaryDirectory(prefix=".venv-build-", dir=candidate_dir.parent) as directory:
-        environment = str(Path(directory).resolve())
-        subprocess.run(["uv", "venv", "--python", python, environment], check=True)
-        command = [
-            "uv",
-            "build",
-            "--no-build-isolation",
-            "--python",
-            environment,
-            "--out-dir",
-            str(candidate_dir / "dist"),
-        ]
-        if not wheel_only:
-            _install_build_requirements(source, environment, requirements, "sdist")
-            subprocess.run([*command, "--sdist", str(source)], check=True)
-            freeze_requirements(candidate_dir / "build-sdist-requirements.txt", environment)
-            (sdist,) = (candidate_dir / "dist").glob("*.tar.gz")
-            extracted = Path(directory) / "source"
-            with tarfile.open(sdist, "r:gz") as archive:
-                archive.extractall(extracted, filter="data")
-            (source,) = extracted.iterdir()
-        _install_build_requirements(source, environment, requirements, "wheel")
-        subprocess.run(
-            [*command, "--wheel", str(source)],
-            check=True,
-        )
-        freeze_requirements(candidate_dir / "build-requirements.txt", environment)
+        for target in ("wheel",) if wheel_only else ("sdist", "wheel"):
+            environment = str(Path(directory) / target)
+            profile = "build-sdist" if target == "sdist" else "build"
+            requirements = candidate_dir / f"{profile}-requirements.in"
+            subprocess.run(["uv", "venv", "--python", python, environment], check=True)
+            _install_build_requirements(source, environment, requirements, target)
+            subprocess.run(
+                [
+                    "uv",
+                    "build",
+                    f"--{target}",
+                    "--no-build-isolation",
+                    "--python",
+                    environment,
+                    "--out-dir",
+                    str(candidate_dir / "dist"),
+                    str(source),
+                ],
+                check=True,
+            )
+            freeze_requirements(candidate_dir / f"{profile}-requirements.txt", environment)
+            if target == "sdist":
+                (sdist,) = (candidate_dir / "dist").glob("*.tar.gz")
+                extracted = Path(directory) / "source"
+                with tarfile.open(sdist, "r:gz") as archive:
+                    archive.extractall(extracted, filter="data")
+                (source,) = extracted.iterdir()
 
 
 def _sha256(path: Path) -> str:
