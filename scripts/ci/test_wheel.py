@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -164,13 +165,49 @@ def test_wheel(
     candidate_dir: Path, python_version: str, mode: str, *, audit_dir: Path | None = None
 ) -> None:
     wheel = _wheel(candidate_dir)
+    outcomes = {}
+    failures = []
+    if audit_dir is not None:
+        audit_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        core_python = _new_venv(root, "core", python_version)
-        _run(["uv", "pip", "install", "--python", str(core_python), str(wheel)])
-        if audit_dir is not None:
-            _inventory(core_python, audit_dir / "runtime-core-requirements.txt")
-        _core_smoke(core_python)
+        shutil.copytree("tests", root / "tests")
+        shutil.copytree("examples", root / "examples")
+        for source in DOCUMENTATION_TEST_INPUTS:
+            destination = root / source
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_dir():
+                shutil.copytree(source, destination, dirs_exist_ok=True)
+            else:
+                shutil.copy2(source, destination)
+        for profile in ("core",) if mode == "core" else ("core", mode):
+            try:
+                _test_profile(root, wheel, python_version, profile, audit_dir)
+            except (subprocess.CalledProcessError, RuntimeError) as error:
+                failures.append(error)
+                outcomes[profile] = "failure"
+                print(f"{profile} profile failed: {error}", file=sys.stderr)
+            else:
+                outcomes[profile] = "success"
+            if audit_dir is not None:
+                (audit_dir / "installed-profiles.json").write_text(
+                    json.dumps(outcomes, indent=2) + "\n", encoding="utf-8"
+                )
+    if failures:
+        raise failures[0]
+
+
+def _test_profile(
+    root: Path, wheel: Path, python_version: str, mode: str, audit_dir: Path | None
+) -> None:
+    extra = "all" if mode == "full" else mode
+    python = _new_venv(root, mode, python_version)
+    requirement = str(wheel) if mode == "core" else f"{wheel}[{extra}]"
+    _run(["uv", "pip", "install", "--python", str(python), requirement])
+    if audit_dir is not None:
+        _inventory(python, audit_dir / f"runtime-{extra}-requirements.txt")
+    if mode == "core":
+        _core_smoke(python)
         blocks = root / "readme-blocks.json"
         script = str(Path(__file__).with_name("readme_smoke.py").resolve())
         _run(
@@ -192,58 +229,21 @@ def test_wheel(
                 str(blocks),
             ]
         )
-        _run([str(core_python), "-I", script, "--blocks", str(blocks)])
-
-        shutil.copytree("tests", root / "tests")
-        shutil.copytree("examples", root / "examples")
-        for source in DOCUMENTATION_TEST_INPUTS:
-            destination = root / source
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if source.is_dir():
-                shutil.copytree(source, destination, dirs_exist_ok=True)
-            else:
-                shutil.copy2(source, destination)
-        _run(
-            [
-                "uv",
-                "pip",
-                "install",
-                "--python",
-                str(core_python),
-                "pytest>=9.0.3",
-                "ty>=0.0.32",
-            ]
-        )
-        _test_contracts(core_python, root, "core")
-        if mode in {"full", "integration"}:
-            extra = "all" if mode == "full" else "integration"
-            test_python = _new_venv(root, mode, python_version)
-            _run(
-                [
-                    "uv",
-                    "pip",
-                    "install",
-                    "--python",
-                    str(test_python),
-                    f"{wheel}[{extra}]",
-                ]
-            )
-            if audit_dir is not None:
-                _inventory(test_python, audit_dir / f"runtime-{extra}-requirements.txt")
-            _run(
-                [
-                    "uv",
-                    "pip",
-                    "install",
-                    "--python",
-                    str(test_python),
-                    "pytest>=9.0.3",
-                    *(["pytest-cov>=5.0.0"] if mode == "full" else []),
-                    "ty>=0.0.32",
-                    *([f"{wheel}[docs]"] if mode == "full" else []),
-                ]
-            )
-            _test_contracts(test_python, root, mode)
+        _run([str(python), "-I", script, "--blocks", str(blocks)])
+    _run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            str(python),
+            "pytest>=9.0.3",
+            *(["pytest-cov>=5.0.0"] if mode == "full" else []),
+            "ty>=0.0.32",
+            *([f"{wheel}[docs]"] if mode == "full" else []),
+        ]
+    )
+    _test_contracts(python, root, mode)
 
 
 def _test_contracts(test_python: Path, root: Path, mode: str) -> None:

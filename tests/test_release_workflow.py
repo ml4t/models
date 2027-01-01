@@ -372,6 +372,55 @@ def _pinned_script(variable, relative, digest) -> Path:
     return path
 
 
+def _run_ci_gate(job_name, needs, bash_executable, pinned_ci_policy, environment):
+    command = next(
+        step["run"]
+        for step in _workflow("ci.yml")["jobs"][job_name]["steps"]
+        if "scripts/ci_policy.py gate" in step.get("run", "")
+    ).replace(".ci-policy/scripts/ci_policy.py", shlex.quote(str(pinned_ci_policy)))
+    return subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        capture_output=True,
+        text=True,
+        env={**os.environ, **environment, "NEEDS_JSON": json.dumps(needs)},
+    )
+
+
+@pytest.mark.parametrize("audit_ok", ["true", "false", ""])
+def test_required_ci_rejects_failed_or_missing_macos_audits(
+    audit_ok, bash_executable, pinned_ci_policy
+):
+    jobs = _workflow("ci.yml")["jobs"]
+    needs = {name: {"result": "success"} for name in jobs["qualify"]["needs"]}
+    needs["cuda-qualification"] = {"result": "skipped"}
+    if "macos-audit" in jobs:
+        command = next(step["run"] for step in jobs["macos-audit"]["steps"] if "run" in step)
+        audit = subprocess.run(
+            [bash_executable, "-e", "-c", command],
+            env={**os.environ, "MACOS_AUDIT_OK": audit_ok},
+            capture_output=True,
+            text=True,
+        )
+        needs["macos-audit"] = {"result": "success" if audit.returncode == 0 else "failure"}
+    environment = {
+        "DOCS_ONLY": "false",
+        "RELEASE": "",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/73/merge",
+    }
+    decision = _run_ci_gate("qualify", needs, bash_executable, pinned_ci_policy, environment)
+    alias = _run_ci_gate(
+        "legacy-decision",
+        {"qualify": {"result": "success" if decision.returncode == 0 else "failure"}},
+        bash_executable,
+        pinned_ci_policy,
+        environment,
+    )
+    expected = 0 if audit_ok == "true" else 1
+    assert decision.returncode == expected, decision.stdout + decision.stderr
+    assert alias.returncode == expected, alias.stdout + alias.stderr
+
+
 @pytest.mark.parametrize(
     ("event", "ref", "version", "docs", "cuda_required"),
     [
@@ -388,11 +437,6 @@ def _pinned_script(variable, relative, digest) -> Path:
 def test_ci_partition_requires_cuda_for_code_on_main_and_releases(
     event, ref, version, docs, cuda_required, docs_result, bash_executable, pinned_ci_policy
 ) -> None:
-    job = _workflow("ci.yml")["jobs"]["qualify"]
-    command = next(
-        step["run"] for step in job["steps"] if step.get("name") == "Require every applicable check"
-    )
-    command = command.replace(".ci-policy/scripts/ci_policy.py", shlex.quote(str(pinned_ci_policy)))
     code = (
         "lint",
         "typecheck",
@@ -401,23 +445,23 @@ def test_ci_partition_requires_cuda_for_code_on_main_and_releases(
         "stable-platform",
         "python-prerelease",
         "dependency-audit",
+        "macos-audit",
     )
     needs = {name: {"result": "skipped" if docs == "true" else "success"} for name in code}
     needs["policy"] = {"result": "success"}
     needs["cuda-qualification"] = {"result": "success" if cuda_required else "skipped"}
     if docs_result != "missing":
         needs["docs"] = {"result": docs_result}
-    result = subprocess.run(
-        [bash_executable, "-e", "-c", command],
-        capture_output=True,
-        text=True,
-        env={
-            **os.environ,
+    result = _run_ci_gate(
+        "qualify",
+        needs,
+        bash_executable,
+        pinned_ci_policy,
+        {
             "DOCS_ONLY": docs,
             "RELEASE": version,
             "GITHUB_EVENT_NAME": event,
             "GITHUB_REF": ref,
-            "NEEDS_JSON": json.dumps(needs),
         },
     )
     assert result.returncode == (0 if docs_result == "success" else 1), (
@@ -1139,16 +1183,64 @@ def test_build_audit_survives_a_runtime_artifact_install_failure(
     assert (reports / "build.status").read_text().strip() == "0"
 
 
+def _copy_installed_inputs(candidate_dir, directory):
+    _copy_audit_inputs(candidate_dir, directory)
+    for name in ("test_wheel.py", "readme_smoke.py"):
+        shutil.copy2(ROOT / "scripts/ci" / name, directory / "scripts/ci" / name)
+    for relative in ("README.md", "mkdocs.yml"):
+        shutil.copy2(ROOT / relative, directory / relative)
+    for name in ("tests", "examples", "docs"):
+        shutil.copytree(ROOT / name, directory / name)
+
+
+@pytest.mark.parametrize("mode", ["full", "integration"])
+def test_installed_optional_contracts_and_inventory_survive_a_core_failure(
+    candidate_dir, tmp_path, bash_executable, mode
+):
+    _copy_installed_inputs(candidate_dir, tmp_path)
+    core_test = tmp_path / "tests/test_types.py"
+    core_test.write_text(
+        core_test.read_text() + "\ndef test_core_contract_cannot_require_optional_polars():\n"
+        "    import polars\n    assert polars.__version__\n"
+    )
+    marker = tmp_path / "optional-contract-executed.txt"
+    optional_test = tmp_path / "tests/test_integration_surfaces.py"
+    optional_test.write_text(
+        optional_test.read_text() + "\ndef test_optional_contract_still_executes():\n"
+        "    from pathlib import Path\n"
+        f"    Path({str(marker)!r}).write_text('complete')\n"
+    )
+    job = "stable-platform" if mode == "full" else "python-prerelease"
+    command = next(
+        step["run"]
+        for step in _workflow("ci.yml")["jobs"][job]["steps"]
+        if step.get("name")
+        in {"Test installed candidate", "Test installed core and integration candidate"}
+    ).replace("${{ steps.setup-python.outputs.python-path }}", sys.executable)
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env={**os.environ, "UV_PYTHON": sys.executable},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0, "the core contract failure must remain blocking"
+    assert "No module named 'polars'" in result.stdout + result.stderr
+    assert marker.is_file(), "core failure suppressed independent optional contracts"
+    reports = tmp_path / "audit-reports"
+    extra = "all" if mode == "full" else "integration"
+    inventory = (reports / f"runtime-{extra}-requirements.txt").read_text()
+    assert "polars==" in inventory and "ml4t-specs==" in inventory
+    assert "pytest==" not in inventory and "pip-audit==" not in inventory
+    profiles = json.loads((reports / "installed-profiles.json").read_text())
+    assert profiles["core"] == "failure"
+    assert profiles[mode] == "success"
+
+
 def test_prerelease_candidate_executes_installed_integration_contracts(
     candidate_dir, tmp_path, bash_executable
 ):
-    _copy_audit_inputs(candidate_dir, tmp_path)
-    for name in ("test_wheel.py", "readme_smoke.py"):
-        shutil.copy2(ROOT / "scripts/ci" / name, tmp_path / "scripts/ci" / name)
-    for relative in ("README.md", "mkdocs.yml"):
-        shutil.copy2(ROOT / relative, tmp_path / relative)
-    for directory in ("tests", "examples", "docs"):
-        shutil.copytree(ROOT / directory, tmp_path / directory)
+    _copy_installed_inputs(candidate_dir, tmp_path)
     marker = tmp_path / "integration-executed.json"
     test = tmp_path / "tests/test_integration_surfaces.py"
     original = test.read_text()

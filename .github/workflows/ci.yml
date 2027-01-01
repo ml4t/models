@@ -591,6 +591,8 @@ jobs:
     needs: build-candidate
     continue-on-error: true
     timeout-minutes: 15
+    outputs:
+      audit_ok: ${{ steps.install-candidate.outcome == 'success' && steps.audit-core.outcome == 'success' && steps.audit-optional.outcome == 'success' && steps.audit-evidence.outcome == 'success' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -648,6 +650,7 @@ jobs:
           persist-credentials: false
 
       - name: Audit hardware core runtime strictly
+        id: audit-core
         if: ${{ !cancelled() }}
         shell: bash
         env:
@@ -663,6 +666,7 @@ jobs:
           bash scripts/ci/dependency_audit.sh --strict runtime-core audit-reports/runtime-core-requirements.txt
 
       - name: Audit installed optional hardware runtime
+        id: audit-optional
         if: ${{ !cancelled() }}
         shell: bash
         env:
@@ -677,6 +681,7 @@ jobs:
           bash scripts/ci/dependency_audit.sh --optional runtime-all audit-reports/runtime-all-requirements.txt
 
       - name: Retain hardware runtime audit
+        id: audit-evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -698,6 +703,17 @@ jobs:
           name: mps-qualification
           path: mps-qualification.json
           if-no-files-found: error
+
+  macos-audit:
+    name: macOS Dependency Audit Decision
+    if: ${{ !cancelled() && needs.policy.outputs.docs_only != 'true' }}
+    needs: [policy, mps-smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful macOS dependency audits and retained reports
+        env:
+          MACOS_AUDIT_OK: ${{ needs.mps-smoke.outputs.audit_ok }}
+        run: test "$MACOS_AUDIT_OK" = true
 
   cuda-qualification:
     name: RTX 3090 CUDA and Performance Qualification
@@ -863,7 +879,7 @@ jobs:
     name: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && inputs.release_version == '' && 'Maintenance CI decision' || 'CI decision' }}
     if: always()
     runs-on: ubuntu-latest
-    needs: [policy, lint, typecheck, coverage, docs, build-candidate, stable-platform, python-prerelease, dependency-audit, cuda-qualification]
+    needs: [policy, lint, typecheck, coverage, docs, build-candidate, stable-platform, python-prerelease, dependency-audit, macos-audit, cuda-qualification]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -879,7 +895,7 @@ jobs:
         run: |
           required=(policy docs)
           skipped=()
-          code=(lint typecheck coverage build-candidate stable-platform python-prerelease dependency-audit)
+          code=(lint typecheck coverage build-candidate stable-platform python-prerelease dependency-audit macos-audit)
           if [[ "$DOCS_ONLY" == true ]]; then
             skipped+=("${code[@]}" cuda-qualification)
           else
