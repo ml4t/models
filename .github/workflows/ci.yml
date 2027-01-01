@@ -334,6 +334,21 @@ jobs:
           path: .audit-policy
           persist-credentials: false
 
+      - name: Select trusted contributor baseline
+        id: audit-base
+        if: ${{ !cancelled() && inputs.release_version == '' && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci/dependency_audit.sh --base
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !cancelled() && steps.audit-base.outputs.sha != '' && steps.audit-base.outputs.sha != '0000000000000000000000000000000000000000' }}
+        with:
+          ref: ${{ steps.audit-base.outputs.sha }}
+          path: .audit-base
+          persist-credentials: false
+
       - name: Run source tests
         env:
           ML4T_CI_POLICY_SCRIPT: .ci-policy/scripts/ci_policy.py
@@ -350,7 +365,7 @@ jobs:
 
       - name: Audit native build dependencies strictly
         shell: bash
-        run: bash scripts/ci/dependency_audit.sh --strict build rebuilt/build-requirements.txt
+        run: bash scripts/ci/dependency_audit.sh --build rebuilt
 
       - name: Verify platform-independent wheel contents
         run: python scripts/ci/candidate.py compare-wheel candidate rebuilt/dist
@@ -370,28 +385,9 @@ jobs:
           --mode full --audit-dir audit-reports
 
       - name: Audit installed runtime dependencies strictly
+        if: ${{ !cancelled() }}
         shell: bash
         run: bash scripts/ci/dependency_audit.sh --strict runtime-core audit-reports/runtime-core-requirements.txt
-
-      - name: Select trusted contributor baseline
-        id: audit-base
-        if: inputs.release_version == '' && (github.event_name == 'pull_request' || github.event_name == 'push')
-        shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != refs/heads/main && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
-            BASE_SHA="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
-          fi
-          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          echo "sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.audit-base.outputs.sha != '' && steps.audit-base.outputs.sha != '0000000000000000000000000000000000000000'
-        with:
-          ref: ${{ steps.audit-base.outputs.sha }}
-          path: .audit-base
-          persist-credentials: false
 
       - name: Audit installed optional runtime
         if: ${{ !cancelled() }}
@@ -417,7 +413,7 @@ jobs:
         with:
           name: native-dependency-audit-${{ matrix.os }}-${{ matrix.python-version }}
           path: |
-            rebuilt/build-requirements.*
+            rebuilt/build*-requirements.*
             audit-reports/
           if-no-files-found: error
 
@@ -463,10 +459,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
-        run: |
-          mkdir -p audit-reports
-          cp candidate/build-requirements.txt audit-reports/build-requirements.txt
-          bash scripts/ci/dependency_audit.sh --strict build audit-reports/build-requirements.txt
+        run: bash scripts/ci/dependency_audit.sh --build candidate sdist
 
       - name: Audit supported minimum dependencies
         if: ${{ !cancelled() }}
@@ -582,6 +575,28 @@ jobs:
           name: release-candidate
           path: candidate
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 611285d05560e90341d069ffaf377f20b897395d # decision 0021, advisory consistency repair
+          path: .audit-policy
+          persist-credentials: false
+
+      - name: Select trusted contributor baseline
+        id: audit-base
+        if: ${{ !cancelled() && inputs.release_version == '' && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci/dependency_audit.sh --base
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !cancelled() && steps.audit-base.outputs.sha != '' && steps.audit-base.outputs.sha != '0000000000000000000000000000000000000000' }}
+        with:
+          ref: ${{ steps.audit-base.outputs.sha }}
+          path: .audit-base
+          persist-credentials: false
+
       - name: Install candidate
         run: |
           bash scripts/ci/dependency_audit.sh --resolve runtime bash -e -c '
@@ -590,14 +605,34 @@ jobs:
             uv pip install --python .mps-venv "${wheel}[all]"
           ' resolve "${{ steps.setup-python.outputs.python-path }}"
 
-      - name: Audit installed hardware runtime strictly
+      - name: Audit hardware core runtime strictly
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          bash scripts/ci/dependency_audit.sh --resolve runtime-core bash -e -c '
+            wheel="$(find candidate/dist -name "*.whl" -print -quit)"
+            uv venv .hardware-core --python "$UV_PYTHON"
+            uv pip install --python .hardware-core "$wheel"
+            python scripts/ci/candidate.py inventory audit-reports/runtime-core-requirements.txt \
+              --python .hardware-core --exclude-project
+          '
+          bash scripts/ci/dependency_audit.sh --strict runtime-core audit-reports/runtime-core-requirements.txt
+
+      - name: Audit installed optional hardware runtime
+        if: ${{ !cancelled() }}
+        shell: bash
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
           HARDWARE_ENVIRONMENT: .mps-venv
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          BASE_SHA: ${{ steps.audit-base.outputs.sha }}
         run: |
-          python scripts/ci/candidate.py inventory audit-reports/runtime-requirements.txt \
+          bash scripts/ci/dependency_audit.sh --resolve runtime-all \
+            python scripts/ci/candidate.py inventory audit-reports/runtime-all-requirements.txt \
             --python "$HARDWARE_ENVIRONMENT" --exclude-project
-          bash scripts/ci/dependency_audit.sh --strict runtime audit-reports/runtime-requirements.txt
+          bash scripts/ci/dependency_audit.sh --optional runtime-all audit-reports/runtime-all-requirements.txt
 
       - name: Retain hardware runtime audit
         if: always()
@@ -657,6 +692,28 @@ jobs:
           python scripts/ci/candidate.py verify candidate
           --expected-commit "${{ github.sha }}"
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 611285d05560e90341d069ffaf377f20b897395d # decision 0021, advisory consistency repair
+          path: .audit-policy
+          persist-credentials: false
+
+      - name: Select trusted contributor baseline
+        id: audit-base
+        if: ${{ !cancelled() && inputs.release_version == '' && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/ci/dependency_audit.sh --base
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !cancelled() && steps.audit-base.outputs.sha != '' && steps.audit-base.outputs.sha != '0000000000000000000000000000000000000000' }}
+        with:
+          ref: ${{ steps.audit-base.outputs.sha }}
+          path: .audit-base
+          persist-credentials: false
+
       - name: Install candidate
         run: |
           bash scripts/ci/dependency_audit.sh --resolve runtime bash -e -c '
@@ -665,14 +722,34 @@ jobs:
             uv pip install --python .cuda-venv "${wheel}[all]"
           ' resolve "${{ steps.setup-python.outputs.python-path }}"
 
-      - name: Audit installed hardware runtime strictly
+      - name: Audit hardware core runtime strictly
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          bash scripts/ci/dependency_audit.sh --resolve runtime-core bash -e -c '
+            wheel="$(find candidate/dist -name "*.whl" -print -quit)"
+            uv venv .hardware-core --python "$UV_PYTHON"
+            uv pip install --python .hardware-core "$wheel"
+            python scripts/ci/candidate.py inventory audit-reports/runtime-core-requirements.txt \
+              --python .hardware-core --exclude-project
+          '
+          bash scripts/ci/dependency_audit.sh --strict runtime-core audit-reports/runtime-core-requirements.txt
+
+      - name: Audit installed optional hardware runtime
+        if: ${{ !cancelled() }}
+        shell: bash
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
           HARDWARE_ENVIRONMENT: .cuda-venv
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          BASE_SHA: ${{ steps.audit-base.outputs.sha }}
         run: |
-          python scripts/ci/candidate.py inventory audit-reports/runtime-requirements.txt \
+          bash scripts/ci/dependency_audit.sh --resolve runtime-all \
+            python scripts/ci/candidate.py inventory audit-reports/runtime-all-requirements.txt \
             --python "$HARDWARE_ENVIRONMENT" --exclude-project
-          bash scripts/ci/dependency_audit.sh --strict runtime audit-reports/runtime-requirements.txt
+          bash scripts/ci/dependency_audit.sh --optional runtime-all audit-reports/runtime-all-requirements.txt
 
       - name: Retain hardware runtime audit
         if: always()

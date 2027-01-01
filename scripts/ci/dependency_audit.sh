@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${1:-}" == --base ]]; then
+  if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != refs/heads/main && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+    BASE_SHA="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+  fi
+  [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+    printf 'Invalid trusted base SHA: expected a full lowercase commit SHA\n' >&2
+    exit 2
+  }
+  printf 'sha=%s\n' "$BASE_SHA" >> "$GITHUB_OUTPUT"
+  exit 0
+fi
+
 mkdir -p audit-reports
 record_resolution() {
   local profile=$1 status=0
@@ -21,6 +33,7 @@ fi
 scanner="$PWD/.venv-audit-scanner"
 setup_profile=contributor
 if [[ "${1:-}" == --strict || "${1:-}" == --optional ]]; then setup_profile=$2; fi
+if [[ "${1:-}" == --build ]]; then setup_profile=build; fi
 setup_scanner() {
   if [[ ! -d "$scanner" ]]; then
     uv venv "$scanner" --python "$UV_PYTHON" || return "$?"
@@ -49,6 +62,26 @@ scan() {
 if [[ "${1:-}" == --strict ]]; then
   scan "$2" "$3"
   exit 0
+fi
+
+if [[ "${1:-}" == --build ]]; then
+  [[ "$#" == 2 || "$#" == 3 && "$3" == sdist ]] || {
+    printf 'Build auditing accepts a directory and optional sdist phase\n' >&2
+    exit 2
+  }
+  profiles=(build build-wheel-hook)
+  if [[ "${3:-}" == sdist ]]; then profiles+=(build-sdist build-sdist-hook); fi
+  status=0
+  for profile in "${profiles[@]}"; do
+    result=0
+    record_resolution "$profile" cp "$2/$profile-requirements.txt" \
+      "audit-reports/$profile-requirements.txt" || result=$?
+    if [[ "$result" == 0 ]]; then
+      scan "$profile" "audit-reports/$profile-requirements.txt" || result=$?
+    fi
+    if [[ "$result" -gt "$status" ]]; then status=$result; fi
+  done
+  exit "$status"
 fi
 
 if [[ -z "$RELEASE_VERSION" && ( "$GITHUB_EVENT_NAME" == pull_request || \

@@ -42,6 +42,9 @@ def _install_build_requirements(
     requirements.write_text(previous + "\n".join(["pyproject-hooks", *declared]) + "\n")
     install = ["uv", "pip", "install", "--python", environment, "-r", str(requirements)]
     subprocess.run(install, check=True)
+    freeze_requirements(
+        requirements.with_name(f"build-{target}-hook-requirements.txt"), environment
+    )
     hook_requirements = requirements.with_name(f"build-{target}-requirements.json")
     subprocess.run(
         [
@@ -93,6 +96,7 @@ def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None
         if not wheel_only:
             _install_build_requirements(source, environment, requirements, "sdist")
             subprocess.run([*command, "--sdist", str(source)], check=True)
+            freeze_requirements(candidate_dir / "build-sdist-requirements.txt", environment)
             (sdist,) = (candidate_dir / "dist").glob("*.tar.gz")
             extracted = Path(directory) / "source"
             with tarfile.open(sdist, "r:gz") as archive:

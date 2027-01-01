@@ -481,6 +481,66 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(
     assert len(list((directory / "dist").glob("*.whl"))) == 1
 
 
+def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(tmp_path, bash_executable):
+    (tmp_path / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
+        '[project]\nname="ci-build-phase-probe"\nversion="0.0.1"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["src/probe"]\n'
+        '[tool.hatch.build.targets.sdist]\ninclude=["src", "hatch_build.py", "pyproject.toml"]\n'
+        '[tool.hatch.build.targets.sdist.hooks.custom]\npath="hatch_build.py"\n'
+        'dependencies=["typing-extensions>=4.12"]\n'
+        '[tool.hatch.build.targets.wheel.hooks.custom]\npath="hatch_build.py"\n'
+        'dependencies=["typing-extensions>=4.12,<4.13"]\n'
+    )
+    package = tmp_path / "src/probe"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (tmp_path / "hatch_build.py").write_text(
+        "from importlib.metadata import version\n"
+        "from hatchling.builders.hooks.plugin.interface import BuildHookInterface\n"
+        "class CustomBuildHook(BuildHookInterface):\n"
+        "    def initialize(self, version_name, build_data):\n"
+        "        print('BUILD-PHASE=' + self.target_name + ':' + version('typing_extensions'))\n"
+    )
+    scripts = tmp_path / "scripts/ci"
+    scripts.mkdir(parents=True)
+    for name in ("candidate.py", "dependency_audit.sh"):
+        shutil.copy2(ROOT / "scripts/ci" / name, scripts / name)
+    result = subprocess.run(
+        [sys.executable, str(scripts / "candidate.py"), "build", "candidate"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    output = result.stdout + result.stderr
+    versions = dict(
+        line.removeprefix("BUILD-PHASE=").split(":")
+        for line in output.splitlines()
+        if line.startswith("BUILD-PHASE=")
+    )
+    assert versions["sdist"] != versions["wheel"], output
+    steps = _workflow("ci.yml")["jobs"]["dependency-audit"]["steps"]
+    command = next(
+        step["run"]
+        for step in steps
+        if step.get("name") == "Audit canonical build dependencies strictly"
+    )
+    subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env={**os.environ, "UV_PYTHON": sys.executable},
+        check=True,
+    )
+    reports = tmp_path / "audit-reports"
+    for target, profile in (("sdist", "build-sdist"), ("wheel", "build")):
+        report = json.loads((reports / f"{profile}.json").read_text())
+        dependencies = {
+            item["name"].replace("_", "-"): item["version"] for item in report["dependencies"]
+        }
+        assert dependencies["typing-extensions"] == versions[target]
+
+
 @pytest.fixture
 def documentation_job_inputs(tmp_path):
     for relative in (
@@ -1015,6 +1075,18 @@ def test_build_audit_survives_a_runtime_artifact_install_failure(
     report = json.loads((reports / "build.json").read_text())
     assert report["dependencies"]
     assert (reports / "build.status").read_text().strip() == "0"
+    (tmp_path / "candidate/build-sdist-hook-requirements.txt").unlink()
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert int((reports / "build-sdist-hook-resolution.status").read_text()) != 0
+    assert (reports / "build-sdist-hook-resolution.stderr").read_text()
+    assert (reports / "build.status").read_text().strip() == "0"
 
 
 def test_prerelease_candidate_executes_installed_integration_contracts(
@@ -1078,10 +1150,41 @@ def test_prerelease_candidate_executes_installed_integration_contracts(
     )
     assert result.returncode != 0, result.stdout + result.stderr
     assert "unexpected" in result.stdout + result.stderr
+    test.write_text(original)
+    core_test = tmp_path / "tests/test_types.py"
+    core_test.write_text(
+        core_test.read_text() + "\ndef test_core_api_requires_no_integration_extra():\n"
+        "    import polars\n"
+        "    assert polars.__version__\n"
+    )
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0, "core contracts ran only with optional integration packages"
+    assert "No module named 'polars'" in result.stdout + result.stderr
+    core_audit = next(
+        step["run"]
+        for step in _workflow("ci.yml")["jobs"]["stable-platform"]["steps"]
+        if step.get("name") == "Audit installed runtime dependencies strictly"
+    )
+    subprocess.run(
+        [bash_executable, "-e", "-c", core_audit],
+        cwd=tmp_path,
+        env=environment,
+        check=True,
+    )
+    report = json.loads((reports / "runtime-core.json").read_text())
+    assert report["dependencies"]
+    assert (reports / "runtime-core.status").read_text().strip() == "0"
 
 
+@pytest.mark.parametrize("job_name", ["stable-platform", "mps-smoke", "cuda-qualification"])
 def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_findings(
-    tmp_path, bash_executable, pinned_dependency_audit
+    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit, job_name
 ):
     from scripts.ci import candidate
 
@@ -1089,6 +1192,8 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
     scripts = tmp_path / "scripts/ci"
     scripts.mkdir(parents=True)
     shutil.copy2(ROOT / "scripts/ci/dependency_audit.sh", scripts / "dependency_audit.sh")
+    shutil.copy2(ROOT / "scripts/ci/candidate.py", scripts / "candidate.py")
+    shutil.copytree(candidate_dir, tmp_path / "candidate")
     policy = tmp_path / ".audit-policy/scripts"
     policy.mkdir(parents=True)
     shutil.copy2(pinned_dependency_audit, policy / "dependency_audit.py")
@@ -1121,12 +1226,18 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
         '[build-system]\nrequires=[]\nbuild-backend="unavailable_backend_must_not_execute"\n'
     )
     baseline.write_text(metadata)
-    job = _workflow("ci.yml")["jobs"]["stable-platform"]
+    job = _workflow("ci.yml")["jobs"][job_name]
     command = "\n".join(
         step["run"]
         for step in job["steps"]
         if step.get("name")
-        in {"Audit installed runtime dependencies strictly", "Audit installed optional runtime"}
+        in {
+            "Audit installed runtime dependencies strictly",
+            "Audit installed optional runtime",
+            "Audit installed hardware runtime strictly",
+            "Audit hardware core runtime strictly",
+            "Audit installed optional hardware runtime",
+        }
     )
     env = {
         **os.environ,
@@ -1134,9 +1245,13 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
         "BASE_SHA": "a" * 40,
         "GITHUB_EVENT_NAME": "pull_request",
         "RELEASE_VERSION": "",
+        "HARDWARE_ENVIRONMENT": str(environment),
     }
 
     def audit(expected):
+        hardware_core = tmp_path / ".hardware-core"
+        if hardware_core.exists():
+            shutil.rmtree(hardware_core)
         result = subprocess.run(
             [bash_executable, "-e", "-c", command],
             cwd=tmp_path,

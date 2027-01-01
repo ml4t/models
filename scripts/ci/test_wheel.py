@@ -62,9 +62,11 @@ def _new_venv(root: Path, name: str, python_version: str) -> Path:
 def _installed_test_paths(root: Path, mode: str) -> list[str]:
     tests = root / "tests"
     if mode in {"core", "integration"}:
-        names = CORE_TESTS
-        if mode == "integration":
-            names += ("test_integration_backtest.py", "test_integration_surfaces.py")
+        names = (
+            CORE_TESTS
+            if mode == "core"
+            else ("test_integration_backtest.py", "test_integration_surfaces.py")
+        )
         return [str(tests / name) for name in names]
     return [
         str(path)
@@ -192,7 +194,27 @@ def test_wheel(
         )
         _run([str(core_python), "-I", script, "--blocks", str(blocks)])
 
-        test_python = core_python
+        shutil.copytree("tests", root / "tests")
+        shutil.copytree("examples", root / "examples")
+        for source in DOCUMENTATION_TEST_INPUTS:
+            destination = root / source
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_dir():
+                shutil.copytree(source, destination, dirs_exist_ok=True)
+            else:
+                shutil.copy2(source, destination)
+        _run(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                str(core_python),
+                "pytest>=9.0.3",
+                "ty>=0.0.32",
+            ]
+        )
+        _test_contracts(core_python, root, "core")
         if mode in {"full", "integration"}:
             extra = "all" if mode == "full" else "integration"
             test_python = _new_venv(root, mode, python_version)
@@ -221,48 +243,30 @@ def test_wheel(
                     *([f"{wheel}[docs]"] if mode == "full" else []),
                 ]
             )
-        else:
-            _run(
-                [
-                    "uv",
-                    "pip",
-                    "install",
-                    "--python",
-                    str(test_python),
-                    "pytest>=9.0.3",
-                    "ty>=0.0.32",
-                ]
-            )
+            _test_contracts(test_python, root, mode)
 
-        shutil.copytree("tests", root / "tests")
-        shutil.copytree("examples", root / "examples")
-        for source in DOCUMENTATION_TEST_INPUTS:
-            destination = root / source
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if source.is_dir():
-                shutil.copytree(source, destination, dirs_exist_ok=True)
-            else:
-                shutil.copy2(source, destination)
-        selected_tests = _installed_test_paths(root, mode)
-        _run(
-            [
-                str(test_python),
-                "-m",
-                "pytest",
-                *selected_tests,
-                "-q",
-                "--tb=short",
-            ],
-            cwd=root,
-        )
-        consumer = root / "typed_consumer.py"
-        consumer.write_text(
-            "from ml4t.models import PCAConfig\n"
-            "config = PCAConfig(n_factors=1)\n"
-            "invalid: str = config.n_factors\n",
-            encoding="utf-8",
-        )
-        _check_consumer_types(test_python, consumer, root)
+
+def _test_contracts(test_python: Path, root: Path, mode: str) -> None:
+    selected_tests = _installed_test_paths(root, mode)
+    _run(
+        [
+            str(test_python),
+            "-m",
+            "pytest",
+            *selected_tests,
+            "-q",
+            "--tb=short",
+        ],
+        cwd=root,
+    )
+    consumer = root / "typed_consumer.py"
+    consumer.write_text(
+        "from ml4t.models import PCAConfig\n"
+        "config = PCAConfig(n_factors=1)\n"
+        "invalid: str = config.n_factors\n",
+        encoding="utf-8",
+    )
+    _check_consumer_types(test_python, consumer, root)
 
 
 def main() -> None:
