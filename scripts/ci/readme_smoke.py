@@ -39,11 +39,11 @@ def extract_python_blocks(markdown: str) -> list[str]:
         if opening := re.fullmatch(r"[ \t]*(`{3,}|~{3,})([^\r\n]*)", line.rstrip("\r\n")):
             fence, info = opening.groups()
             info = info.strip().casefold()
-            python = bool(re.match(r"(?:python3?|py(?:3|i)?)(?:\s|$)", info)) or (
-                info.startswith("{")
-                and info.endswith("}")
-                and bool(re.search(r"(?:^|\s)\.(?:python3?|py(?:3|i)?)(?:\s|$)", info[1:-1]))
-            )
+            if info.startswith("{") and info.endswith("}"):
+                info = info[1:-1].strip()
+                python = bool(re.search(r"(?:^|\s)\.?\b(?:python3?|py(?:3|i)?)(?:\s|$)", info))
+            else:
+                python = bool(re.match(r"\.?(?:python3?|py(?:3|i)?)(?:\s|$)", info))
     return blocks
 
 

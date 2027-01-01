@@ -156,6 +156,14 @@ jobs:
           echo "UV_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
           uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
 
+      - name: Check out gate implementation for workflow tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 19a357686bb16cd8b1c2ec7366582f5d47136f57
+          path: .ci-policy
+          persist-credentials: false
+
       - name: Measure coverage
         run: uv run pytest tests/ -q --cov-report=json:coverage.json
 
@@ -298,6 +306,14 @@ jobs:
         run: |
           echo "UV_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
           uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
+
+      - name: Check out gate implementation for workflow tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 19a357686bb16cd8b1c2ec7366582f5d47136f57
+          path: .ci-policy
+          persist-credentials: false
 
       - name: Run source tests
         run: uv run pytest tests/ -q --tb=short
@@ -713,7 +729,11 @@ jobs:
               skipped+=(cuda-qualification)
             fi
           fi
-          python .ci-policy/scripts/ci_policy.py gate --required "${required[@]}" --skipped "${skipped[@]}"
+          arguments=(--required "${required[@]}")
+          if [[ "${#skipped[@]}" -gt 0 ]]; then
+            arguments+=(--skipped "${skipped[@]}")
+          fi
+          python .ci-policy/scripts/ci_policy.py gate "${arguments[@]}"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.policy.outputs.docs_only != 'true'

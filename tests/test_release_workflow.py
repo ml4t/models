@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -339,40 +341,70 @@ def test_ci_matrix_executes_the_required_cadence(
         }
 
 
+@pytest.fixture(scope="module")
+def pinned_ci_policy() -> Path:
+    path = Path(os.environ.get("ML4T_CI_POLICY_SCRIPT", ROOT / ".ci-policy/scripts/ci_policy.py"))
+    if not path.is_file():
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail("The workflow must check out the pinned ecosystem gate before source tests")
+        pytest.skip("Set ML4T_CI_POLICY_SCRIPT to ecosystem scripts/ci_policy.py at 19a3576")
+    assert hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest() == (
+        "74da30d6a8deb7d1a3b433ebe190f46cdcdea2282b3ea603d5ce7a7bedd4b4ab"
+    ), "The full CLI regression requires the production gate revision"
+    return path
+
+
 @pytest.mark.parametrize(
-    ("event", "version", "docs", "cuda_required"),
+    ("event", "ref", "version", "docs", "cuda_required"),
     [
-        ("pull_request", "", "false", False),
-        ("push", "", "false", True),
-        ("push", "", "true", False),
-        ("workflow_call", "0.2.0", "false", True),
+        ("pull_request", "refs/pull/73/merge", "", "false", False),
+        ("push", "refs/heads/main", "", "false", True),
+        ("push", "refs/heads/main", "", "true", False),
+        ("push", "refs/heads/develop", "", "false", False),
+        ("schedule", "refs/heads/main", "", "false", False),
+        ("workflow_dispatch", "refs/heads/main", "", "false", False),
+        ("workflow_dispatch", "refs/heads/main", "0.2.0", "false", True),
     ],
 )
+@pytest.mark.parametrize("docs_result", ["success", "failure", "cancelled", "skipped", "missing"])
 def test_ci_partition_requires_cuda_for_code_on_main_and_releases(
-    event, version, docs, cuda_required, bash_executable
+    event, ref, version, docs, cuda_required, docs_result, bash_executable, pinned_ci_policy
 ) -> None:
     job = _workflow("ci.yml")["jobs"]["qualify"]
     command = next(
         step["run"] for step in job["steps"] if step.get("name") == "Require every applicable check"
     )
-    # Inspect the production selection before handing it to the independently tested shared gate.
-    selection = command.split("python .ci-policy")[0]
-    selection += 'printf "%s\\n" "${required[@]}"'
-    result = subprocess.check_output(
-        [bash_executable, "-e", "-c", selection],
+    command = command.replace(".ci-policy/scripts/ci_policy.py", shlex.quote(str(pinned_ci_policy)))
+    code = (
+        "lint",
+        "typecheck",
+        "coverage",
+        "build-candidate",
+        "stable-platform",
+        "python-prerelease",
+        "dependency-audit",
+    )
+    needs = {name: {"result": "skipped" if docs == "true" else "success"} for name in code}
+    needs["policy"] = {"result": "success"}
+    needs["cuda-qualification"] = {"result": "success" if cuda_required else "skipped"}
+    if docs_result != "missing":
+        needs["docs"] = {"result": docs_result}
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        capture_output=True,
         text=True,
         env={
             **os.environ,
             "DOCS_ONLY": docs,
             "RELEASE": version,
             "GITHUB_EVENT_NAME": event,
-            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REF": ref,
+            "NEEDS_JSON": json.dumps(needs),
         },
-    ).splitlines()
-    assert ("cuda-qualification" in result) == cuda_required
-    assert {"policy", "docs"} <= set(result)
-    if docs == "true":
-        assert set(result) == {"policy", "docs"}
+    )
+    assert result.returncode == (0 if docs_result == "success" else 1), (
+        result.stdout + result.stderr
+    )
 
 
 @pytest.mark.parametrize("job_name", ["build-candidate", "stable-platform"])
@@ -470,6 +502,10 @@ def _run_documentation_job(directory, bash_executable):
         ("docs/user-guide/latent-factor-pipelines.md", '{.python title="pipeline.py"}'),
         ("docs/user-guide/direct-asset-prediction.md", '{.python title="example.py"}'),
         ("docs/user-guide/latent-factor-pipelines.md", "pyi"),
+        ("docs/user-guide/latent-factor-pipelines.md", ".python"),
+        ("docs/user-guide/latent-factor-pipelines.md", "{python}"),
+        ("docs/user-guide/latent-factor-pipelines.md", "{ py }"),
+        ("docs/user-guide/latent-factor-pipelines.md", ".PY"),
     ],
 )
 def test_docs_job_rejects_a_broken_executable_example(
