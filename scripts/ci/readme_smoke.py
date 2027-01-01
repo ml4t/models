@@ -114,7 +114,7 @@ def execute(blocks: list[str], expected_version: str) -> None:
     np.random.seed(0)
     namespace = {"__name__": "__main__"}
     for source in blocks:
-        exec(compile(source, "README.md", "exec"), namespace)
+        exec(compile(source, "README.md", "exec", dont_inherit=True), namespace)
 
 
 def run(readme: Path, expected_version: str) -> None:

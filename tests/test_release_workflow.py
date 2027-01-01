@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import os
@@ -468,13 +467,15 @@ def documentation_job_inputs(tmp_path):
     for relative in (
         "README.md",
         "mkdocs.yml",
+        "pyproject.toml",
+        "scripts/ci/readme_smoke.py",
         "tests/test_release_workflow.py",
         "tests/test_examples.py",
     ):
         destination = tmp_path / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / relative, destination)
-    for directory in ("docs", "examples"):
+    for directory in ("docs", "examples", "src"):
         shutil.copytree(ROOT / directory, tmp_path / directory)
     return tmp_path
 
@@ -491,6 +492,8 @@ def _run_documentation_job(directory, bash_executable):
             **os.environ,
             "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
             "PYTHONPATH": str(ROOT),
+            "UV_PROJECT_ENVIRONMENT": str(ROOT / ".venv"),
+            "UV_NO_SYNC": "1",
         },
         capture_output=True,
         text=True,
@@ -528,7 +531,7 @@ def test_docs_job_rejects_a_broken_executable_example(
     )
     result = _run_documentation_job(tmp_path, bash_executable)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "missing_documentation_dependency" in result.stdout
+    assert "missing_documentation_dependency" in result.stdout + result.stderr
     path.write_text(original)
     result = _run_documentation_job(tmp_path, bash_executable)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -544,7 +547,7 @@ def test_docs_job_checks_a_rendered_fence_after_an_unclosed_quoted_fence(
     )
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "TypeError" in result.stdout
+    assert "TypeError" in result.stdout + result.stderr
     path.write_text(path.read_text().replace("n_factor=", "n_factors="))
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -560,7 +563,7 @@ def test_docs_job_does_not_compile_output_with_python_in_its_title(
     path.write_text(path.read_text().replace(".text", ".python"))
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "SyntaxError" in result.stdout
+    assert "SyntaxError" in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("container", ['!!! note "Example"', '??? note "Example"', '=== "Python"'])
@@ -574,7 +577,7 @@ def test_docs_job_checks_python_inside_a_configured_site_container(
     )
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "TypeError" in result.stdout
+    assert "TypeError" in result.stdout + result.stderr
     path.write_text(path.read_text().replace("n_factor=", "n_factors="))
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -627,6 +630,63 @@ def test_readme_smoke_compiles_follow_on_future_imports_as_separate_blocks(
     readme_smoke.run(path, __version__)
 
 
+def test_docs_job_rejects_a_readme_dependency_available_only_in_docs(
+    documentation_job_inputs, bash_executable
+):
+    path = documentation_job_inputs / "README.md"
+    original = path.read_text()
+    path.write_text(original.replace("```python\n", "```python\nimport yaml\n", 1))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "No module named 'yaml'" in result.stdout + result.stderr
+    path.write_text(original)
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_docs_job_preserves_import_guards_and_exception_handlers(
+    documentation_job_inputs, bash_executable
+):
+    path = documentation_job_inputs / "docs/getting-started/guarded-import.md"
+    path.write_text(
+        "```python\nimport sys\nif sys.platform == 'unavailable-platform':\n"
+        "    import platform_only_dependency\n"
+        "try:\n    import unavailable_optional_dependency\n"
+        "except ModuleNotFoundError:\n    pass\n```\n"
+    )
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+    path.write_text(path.read_text().replace("== 'unavailable-platform'", "== sys.platform"))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "platform_only_dependency" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "document",
+    ["README.md", "docs/getting-started/annotations.md", "docs/getting-started/quickstart.md"],
+)
+def test_docs_job_uses_the_examples_own_annotation_semantics(
+    documentation_job_inputs, bash_executable, document
+):
+    path = documentation_job_inputs / document
+    original = path.read_text() if path.exists() else ""
+    block = "```python\ndef annotated(value: UndefinedAnnotation):\n    return value\nannotated.__annotations__\n```\n"
+    if document == "README.md":
+        source = original.replace("\n## Model Families", "\n" + block + "\n## Model Families", 1)
+    else:
+        source = original + "\n" + block
+    path.write_text(source)
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "UndefinedAnnotation" in result.stdout + result.stderr
+    path.write_text(
+        source.replace("def annotated", "from __future__ import annotations\ndef annotated")
+    )
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize(
     ("document", "correct", "broken"),
     [
@@ -643,22 +703,10 @@ def test_docs_job_rejects_a_broken_guide_api_call(
     path.write_text(original.replace(correct, broken, 1))
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "AttributeError" in result.stdout
+    assert "AttributeError" in result.stdout + result.stderr
     path.write_text(original)
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_documented_python_imports_resolve() -> None:
-    for path in [ROOT / "README.md", *(ROOT / "docs").rglob("*.md")]:
-        for source in readme_smoke.extract_python_blocks(
-            path.read_text(encoding="utf-8"), config_file=ROOT / "mkdocs.yml"
-        ):
-            module = ast.parse(source, filename=str(path))
-            for node in ast.walk(module):
-                if isinstance(node, ast.Import | ast.ImportFrom):
-                    imports = ast.Module(body=[node], type_ignores=[])
-                    exec(compile(imports, str(path), "exec"), {})
 
 
 def test_documented_pipeline_composition_executes() -> None:
@@ -669,7 +717,7 @@ def test_documented_pipeline_composition_executes() -> None:
     assert sources, "Pipeline guide must contain an executable Python example"
     namespace = {"__name__": "__main__"}
     for source in sources:
-        exec(compile(source, str(path), "exec"), namespace)
+        exec(compile(source, str(path), "exec", dont_inherit=True), namespace)
 
 
 def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
@@ -714,7 +762,7 @@ def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
         for source in readme_smoke.extract_python_blocks(
             path.read_text(encoding="utf-8"), config_file=ROOT / "mkdocs.yml"
         ):
-            exec(compile(source, str(path), "exec"), namespace)
+            exec(compile(source, str(path), "exec", dont_inherit=True), namespace)
 
 
 @pytest.mark.parametrize("document", ["README.md", "docs/getting-started/additional-example.md"])
@@ -734,7 +782,9 @@ def test_docs_job_rejects_an_additional_example_with_a_broken_api_call(
         )
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "AttributeError" in result.stdout or "TypeError" in result.stdout
+    assert "AttributeError" in result.stdout + result.stderr or "TypeError" in (
+        result.stdout + result.stderr
+    )
     path.write_text(
         path.read_text().replace("predcit", "predict").replace("n_factor=", "n_factors=")
     )
@@ -794,7 +844,7 @@ def test_docs_job_rejects_broken_python_inside_markdown_containers(
     path.write_text(opening + "\n".join(body_prefix + line for line in lines) + "\n")
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "TypeError" in result.stdout
+    assert "TypeError" in result.stdout + result.stderr
     path.write_text(path.read_text().replace("n_factor=", "n_factors="))
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 0, result.stdout + result.stderr
