@@ -912,10 +912,7 @@ def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
             "group_ids_n": None,
             "adjacency_nn": None,
         }
-        for source in readme_smoke.extract_document_python_blocks(
-            path, config_file=ROOT / "mkdocs.yml"
-        ):
-            exec(compile(source, str(path), "exec", dont_inherit=True), namespace)
+        readme_smoke.execute_document(path, namespace, config_file=ROOT / "mkdocs.yml")
 
 
 def test_docs_job_rejects_a_missing_calendar_handoff_import(
@@ -974,6 +971,36 @@ def test_docs_job_rejects_an_additional_example_with_a_broken_api_call(
     )
     path.write_text(
         path.read_text().replace("predcit", "predict").replace("n_factor=", "n_factors=")
+    )
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("document", ["README.rst", "docs/getting-started/doctest.rst"])
+def test_docs_job_rejects_broken_rst_doctests_and_checks_their_output(
+    documentation_job_inputs, bash_executable, document
+):
+    path = documentation_job_inputs / document
+    source = (
+        ".. code-block:: python\n\n    from ml4t.models import PCAConfig\n"
+        "    factor_count = 1\n\n"
+        ">>> config = PCAConfig(n_factor=factor_count)\n"
+        ">>> config.n_factors\n1\n"
+    )
+    path.write_text(source)
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "TypeError" in result.stdout + result.stderr
+    source = source.replace("n_factor=", "n_factors=")
+    path.write_text(source.replace("config.n_factors\n1", "config.n_factors\n2"))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "DocTestFailure" in result.stdout + result.stderr
+    path.write_text(
+        source + "\n.. code:: python\n\n    assert config.n_factors == factor_count\n"
+        "    factor_count += 1\n\n"
+        ">>> for count in range(config.n_factors, factor_count + 1):\n"
+        "...     print(count)\n1\n2\n"
     )
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 0, result.stdout + result.stderr

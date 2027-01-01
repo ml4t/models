@@ -93,10 +93,16 @@ def extract_python_blocks(source: str, *, config_file: Path = CONFIG) -> list[st
     return _blocks(source, config_file).blocks
 
 
-def extract_document_python_blocks(path: Path, *, config_file: Path = CONFIG) -> list[str]:
+def execute_document(
+    path: Path, namespace: dict[str, object], *, config_file: Path = CONFIG
+) -> None:
     source = path.read_text(encoding="utf-8")
     if path.suffix != ".rst":
-        return extract_python_blocks(source, config_file=config_file)
+        for block in extract_python_blocks(source, config_file=config_file):
+            exec(compile(block, str(path), "exec", dont_inherit=True), namespace)
+        return
+    import doctest
+
     from docutils import nodes
     from docutils.core import publish_doctree
 
@@ -109,13 +115,19 @@ def extract_document_python_blocks(path: Path, *, config_file: Path = CONFIG) ->
             "halt_level": 2,
         },
     )
-    return [
-        node.rawsource
-        for node in tree.findall(nodes.literal_block)
-        if {"python", "python3", "py", "py3", "pyi"}.intersection(
+    for node in tree.findall(
+        lambda item: isinstance(item, (nodes.literal_block, nodes.doctest_block))
+    ):
+        if isinstance(node, nodes.doctest_block):
+            test = doctest.DocTestParser().get_doctest(
+                node.rawsource, namespace, str(path), str(path), (node.line or 1) - 1
+            )
+            test.globs = namespace
+            doctest.DebugRunner(verbose=False).run(test, clear_globs=False)
+        elif {"python", "python3", "py", "py3", "pyi"}.intersection(
             label.casefold() for label in node["classes"]
-        )
-    ]
+        ):
+            exec(compile(node.rawsource, str(path), "exec", dont_inherit=True), namespace)
 
 
 def extract_quick_start(source: str, *, config_file: Path = CONFIG) -> list[str]:
