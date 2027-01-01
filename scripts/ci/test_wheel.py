@@ -183,7 +183,7 @@ def test_wheel(
         for profile in ("core",) if mode == "core" else ("core", mode):
             try:
                 _test_profile(root, wheel, python_version, profile, audit_dir)
-            except (subprocess.CalledProcessError, RuntimeError) as error:
+            except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
                 failures.append(error)
                 outcomes[profile] = "failure"
                 print(f"{profile} profile failed: {error}", file=sys.stderr)
@@ -205,12 +205,16 @@ def _test_profile(
     requirement = str(wheel) if mode == "core" else f"{wheel}[{extra}]"
     _run(["uv", "pip", "install", "--python", str(python), requirement])
     inventory_failure = None
-    if audit_dir is not None:
-        try:
-            _inventory(python, audit_dir / f"runtime-{extra}-requirements.txt")
-        except (subprocess.CalledProcessError, RuntimeError) as error:
-            inventory_failure = error
-            print(f"{mode} runtime inventory failed: {error}", file=sys.stderr)
+    runtime_inventory = (
+        audit_dir / f"runtime-{extra}-requirements.txt"
+        if audit_dir is not None
+        else root / f"runtime-{extra}-requirements.txt"
+    )
+    try:
+        _inventory(python, runtime_inventory)
+    except (subprocess.CalledProcessError, RuntimeError) as error:
+        inventory_failure = error
+        print(f"{mode} runtime inventory failed: {error}", file=sys.stderr)
     if mode == "core":
         _core_smoke(python)
         blocks = root / "readme-blocks.json"
@@ -242,12 +246,29 @@ def _test_profile(
             "install",
             "--python",
             str(python),
+            *(["--constraint", str(runtime_inventory)] if inventory_failure is None else []),
             "pytest>=9.0.3",
             *(["pytest-cov>=5.0.0"] if mode == "full" else []),
             "ty>=0.0.32",
             *([f"{wheel}[docs]"] if mode == "full" else []),
         ]
     )
+    try:
+        tested_inventory = root / f"tested-{extra}-requirements.txt"
+        _inventory(python, tested_inventory)
+        before = set(runtime_inventory.read_text(encoding="utf-8").splitlines())
+        after = set(tested_inventory.read_text(encoding="utf-8").splitlines())
+        if not before.issubset(after):
+            raise RuntimeError(
+                f"{mode} tooling changed the exported runtime: {sorted(before - after)}"
+            )
+        if audit_dir is not None:
+            tooling = audit_dir / "tooling" / f"test-tools-{extra}-requirements.txt"
+            tooling.parent.mkdir(parents=True, exist_ok=True)
+            tooling.write_text("\n".join(sorted(after - before)) + "\n", encoding="utf-8")
+    except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+        inventory_failure = inventory_failure or error
+        print(f"{mode} test environment inventory failed: {error}", file=sys.stderr)
     _test_contracts(python, root, mode)
     if inventory_failure is not None:
         raise inventory_failure

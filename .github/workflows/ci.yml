@@ -311,6 +311,7 @@ jobs:
           if-no-files-found: error
 
   stable-platform:
+    if: ${{ !cancelled() && needs.policy.result == 'success' && needs.policy.outputs.docs_only != 'true' && (needs.build-candidate.result == 'success' || needs.build-candidate.result == 'failure') }}
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     needs: [policy, build-candidate]
@@ -332,6 +333,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Download candidate
+        id: candidate-download
+        if: ${{ !cancelled() && needs.build-candidate.result == 'success' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-candidate
@@ -339,12 +342,14 @@ jobs:
 
       - name: Verify candidate identity
         id: candidate-identity
+        if: ${{ !cancelled() && steps.candidate-download.outcome == 'success' }}
         run: >-
           python scripts/ci/candidate.py verify candidate
           --expected-commit "${{ github.sha }}"
 
       - name: Install development environment
         id: development
+        if: ${{ !cancelled() && steps.setup-python.outcome == 'success' }}
         shell: bash
         run: |
           echo "UV_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
@@ -352,6 +357,7 @@ jobs:
 
       - name: Check out gate implementation for workflow tests
         id: gate-policy
+        if: ${{ !cancelled() && steps.development.outcome == 'success' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ml4t/ecosystem
@@ -397,6 +403,7 @@ jobs:
       - name: Rebuild wheel
         if: ${{ !cancelled() && steps.setup-python.outcome == 'success' }}
         id: rebuild
+        shell: bash
         run: >-
           bash scripts/ci/dependency_audit.sh --resolve native-build
           "${{ steps.setup-python.outputs.python-path }}" scripts/ci/candidate.py build rebuilt --wheel
@@ -429,20 +436,27 @@ jobs:
         run: bash scripts/ci/dependency_audit.sh --build rebuilt
 
       - name: Audit installed runtime dependencies strictly
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.candidate-identity.outcome == 'success' }}
         shell: bash
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: bash scripts/ci/dependency_audit.sh --strict runtime-core audit-reports/runtime-core-requirements.txt
 
       - name: Audit installed optional runtime
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.candidate-identity.outcome == 'success' }}
         shell: bash
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
           RELEASE_VERSION: ${{ inputs.release_version }}
           BASE_SHA: ${{ steps.audit-base.outputs.sha }}
         run: bash scripts/ci/dependency_audit.sh --optional runtime-all audit-reports/runtime-all-requirements.txt
+
+      - name: Audit installed test tooling strictly
+        if: ${{ !cancelled() && steps.candidate-identity.outcome == 'success' }}
+        shell: bash
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: bash scripts/ci/dependency_audit.sh --test-tools audit-reports/tooling full
 
       - name: Audit current contributor environment
         if: ${{ !cancelled() }}
@@ -516,6 +530,7 @@ jobs:
               "outcome": os.environ["DOWNLOAD_OUTCOME"],
               "expected_artifact_id": os.environ["EXPECTED_ARTIFACT_ID"],
           }) + "\n", encoding="utf-8")
+          raise SystemExit(1)
           PY
 
       - name: Audit metadata checker dependencies strictly
@@ -667,6 +682,13 @@ jobs:
           RELEASE_VERSION: ${{ inputs.release_version }}
           BASE_SHA: ${{ steps.audit-base.outputs.sha }}
         run: bash scripts/ci/dependency_audit.sh --optional runtime-integration audit-reports/runtime-integration-requirements.txt
+
+      - name: Audit installed test tooling strictly
+        if: ${{ !cancelled() && steps.candidate-identity.outcome == 'success' }}
+        shell: bash
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: bash scripts/ci/dependency_audit.sh --test-tools audit-reports/tooling integration
 
       - name: Retain prerelease runtime audit
         if: always()

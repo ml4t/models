@@ -34,6 +34,7 @@ scanner="$PWD/.venv-audit-scanner"
 setup_profile=contributor
 if [[ "${1:-}" == --strict || "${1:-}" == --optional ]]; then setup_profile=$2; fi
 if [[ "${1:-}" == --build ]]; then setup_profile=build; fi
+if [[ "${1:-}" == --test-tools ]]; then setup_profile=test-tools; fi
 setup_scanner() {
   if [[ ! -d "$scanner" ]]; then
     uv venv "$scanner" --python "$UV_PYTHON" || return "$?"
@@ -70,13 +71,23 @@ if [[ "${1:-}" == --strict ]]; then
   exit 0
 fi
 
-if [[ "${1:-}" == --build ]]; then
-  [[ "$#" == 2 || "$#" == 3 && "$3" == sdist ]] || {
-    printf 'Build auditing accepts a directory and optional sdist phase\n' >&2
-    exit 2
-  }
-  profiles=(build build-wheel-hook)
-  if [[ "${3:-}" == sdist ]]; then profiles+=(build-sdist build-sdist-hook); fi
+if [[ "${1:-}" == --build || "${1:-}" == --test-tools ]]; then
+  if [[ "$1" == --build ]]; then
+    [[ "$#" == 2 || "$#" == 3 && "$3" == sdist ]] || {
+      printf 'Build auditing accepts a directory and optional sdist phase\n' >&2
+      exit 2
+    }
+    profiles=(build build-wheel-hook)
+    if [[ "${3:-}" == sdist ]]; then profiles+=(build-sdist build-sdist-hook); fi
+  else
+    [[ "$#" == 3 && ( "$3" == full || "$3" == integration || "$3" == core ) ]] || {
+      printf 'Test-tool auditing accepts a directory and core/full/integration mode\n' >&2
+      exit 2
+    }
+    profiles=(test-tools-core)
+    if [[ "$3" == full ]]; then profiles+=(test-tools-all); fi
+    if [[ "$3" == integration ]]; then profiles+=(test-tools-integration); fi
+  fi
   status=0
   for profile in "${profiles[@]}"; do
     result=0

@@ -953,7 +953,7 @@ def test_documented_pipeline_composition_executes() -> None:
     readme_smoke.execute_blocks(sources, namespace, filename=str(path))
 
 
-def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
+def test_documented_markdown_examples_execute() -> None:
     cross_section = hardware_qualification._cross_section()
     portfolio = hardware_qualification._portfolio_batch()
     batches = [
@@ -969,7 +969,6 @@ def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
     forecast = runpy.run_path(str(ROOT / "examples/latent_factor_pipeline.py"))[
         "prediction"
     ].asset_forecast
-    monkeypatch.chdir(tmp_path)
     paths = [
         *ROOT.glob("*.md"),
         *ROOT.glob("*.rst"),
@@ -1001,7 +1000,70 @@ def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
     }
     for path in sorted(paths):
         namespace = {"__name__": "__main__", **inputs.get(path.relative_to(ROOT).as_posix(), {})}
-        readme_smoke.execute_document(path, namespace, config_file=ROOT / "mkdocs.yml")
+        readme_smoke.execute_isolated(
+            readme_smoke.execute_document, path, namespace, config_file=ROOT / "mkdocs.yml"
+        )
+
+
+@pytest.mark.parametrize("quickstarts", [False, True])
+@pytest.mark.parametrize("state", ["file", "process"])
+def test_docs_job_rejects_files_and_process_state_supplied_by_another_page(
+    documentation_job_inputs, bash_executable, quickstarts, state
+):
+    if state == "file":
+        producer = "from pathlib import Path\nPath('undeclared-input.txt').write_text('42')\n"
+        consumer = (
+            "from pathlib import Path\nassert Path('undeclared-input.txt').read_text() == '42'\n"
+        )
+        failure = "FileNotFoundError"
+    else:
+        producer = "import builtins\nbuiltins.undeclared_document_input = 42\n"
+        consumer = "import builtins\nassert builtins.undeclared_document_input == 42\n"
+        failure = "AttributeError"
+
+    def block(source):
+        return f"\n```python\n{source}```\n"
+
+    if quickstarts:
+        first = documentation_job_inputs / "README.md"
+        first.write_text(
+            first.read_text().replace(
+                "\n## Model Families", block(producer) + "\n## Model Families", 1
+            )
+        )
+        second = documentation_job_inputs / "docs/getting-started/quickstart.md"
+    else:
+        first = documentation_job_inputs / "docs/getting-started/isolated-1.md"
+        first.write_text(block(producer))
+        second = documentation_job_inputs / "docs/getting-started/isolated-2.md"
+    original = second.read_text() if second.exists() else ""
+    second.write_text(original + block(consumer))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    (documentation_job_inputs / f"{state}-leak.stdout").write_text(result.stdout)
+    (documentation_job_inputs / f"{state}-leak.stderr").write_text(result.stderr)
+    assert result.returncode != 0, "another document supplied an undeclared dependency"
+    assert failure in result.stdout + result.stderr
+    second.write_text(original + block(producer) + block(consumer))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_canonical_input_download_diagnostic_keeps_a_missing_id_blocking(tmp_path, bash_executable):
+    step = next(
+        step
+        for step in _workflow("ci.yml")["jobs"]["dependency-audit"]["steps"]
+        if step.get("name") == "Retain canonical input download failure"
+    )
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", step["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "DOWNLOAD_OUTCOME": "skipped", "EXPECTED_ARTIFACT_ID": ""},
+        capture_output=True,
+        text=True,
+    )
+    diagnostic = json.loads((tmp_path / "audit-reports/canonical-input-download.json").read_text())
+    assert diagnostic == {"outcome": "skipped", "expected_artifact_id": ""}
+    assert result.returncode != 0, "missing producer artifact ID escaped the audit gate"
 
 
 def test_docs_job_rejects_a_missing_calendar_handoff_import(
@@ -1711,6 +1773,76 @@ def test_native_artifact_checks_survive_a_broken_contributor_dependency(
         assert result.returncode == 0, result.stdout + result.stderr
     profiles = json.loads((tmp_path / "audit-reports/installed-profiles.json").read_text())
     assert profiles == {"core": "success", "full": "success"}
+
+
+def test_installed_tool_resolution_cannot_change_audited_runtime_versions(
+    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
+):
+    _copy_installed_inputs(candidate_dir, tmp_path)
+    producer = tmp_path / "scripts/ci/test_wheel.py"
+    original = producer.read_text()
+    producer.write_text(original.replace('"pytest>=9.0.3",', '"pytest>=9.0.3", "numpy==2.3.4",', 1))
+    marker = tmp_path / "tested-numpy.txt"
+    test = tmp_path / "tests/test_types.py"
+    test.write_text(
+        test.read_text() + "\ndef test_record_the_runtime_version_under_contract():\n"
+        "    import numpy\n    from pathlib import Path\n"
+        f"    Path({str(marker)!r}).write_text(numpy.__version__)\n"
+    )
+    command = next(
+        step["run"]
+        for step in _workflow("ci.yml")["jobs"]["stable-platform"]["steps"]
+        if step.get("name") == "Test installed candidate"
+    ).replace("${{ steps.setup-python.outputs.python-path }}", sys.executable)
+    settings = {**os.environ, "UV_PYTHON": sys.executable}
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=settings,
+        capture_output=True,
+        text=True,
+    )
+    (tmp_path / "runtime-drift.stdout").write_text(result.stdout)
+    (tmp_path / "runtime-drift.stderr").write_text(result.stderr)
+    assert result.returncode != 0, (
+        "tools changed tested numpy to " + marker.read_text() + " after runtime export"
+    )
+    producer.write_text(original)
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=settings,
+        capture_output=True,
+        text=True,
+    )
+    (tmp_path / "runtime-preserved.stdout").write_text(result.stdout)
+    (tmp_path / "runtime-preserved.stderr").write_text(result.stderr)
+    assert result.returncode == 0, result.stdout + result.stderr
+    requirements = (
+        (tmp_path / "audit-reports/runtime-core-requirements.txt").read_text().splitlines()
+    )
+    assert f"numpy=={marker.read_text()}" in requirements
+    tools = (tmp_path / "audit-reports/tooling/test-tools-core-requirements.txt").read_text()
+    assert "pytest==" in tools and "numpy==" not in tools
+    command = next(
+        step["run"]
+        for step in _workflow("ci.yml")["jobs"]["stable-platform"]["steps"]
+        if step.get("name") == "Audit installed test tooling strictly"
+    )
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=settings,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    for profile in ("core", "all"):
+        report = json.loads((tmp_path / f"audit-reports/test-tools-{profile}.json").read_text())
+        assert report["dependencies"]
+        assert all(
+            not item["vulns"] and not item.get("skip_reason") for item in report["dependencies"]
+        )
 
 
 @pytest.mark.parametrize("mode", ["full", "integration"])

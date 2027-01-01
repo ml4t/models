@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mkdocs.config.defaults import MkDocsConfig
 
 CONFIG = Path(__file__).resolve().parents[2] / "mkdocs.yml"
@@ -167,6 +169,27 @@ def execute_document(
     execute_blocks(blocks, namespace, filename=str(path))
 
 
+def _execute_in_directory(function, args, kwargs, directory):
+    import os
+
+    os.chdir(directory)
+    function(*args, **kwargs)
+
+
+def execute_isolated(function: Callable[..., None], *args: object, **kwargs: object) -> None:
+    import multiprocessing
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="document-") as directory:
+        process = multiprocessing.get_context("spawn").Process(
+            target=_execute_in_directory, args=(function, args, kwargs, directory)
+        )
+        process.start()
+        process.join()
+        if process.exitcode != 0:
+            raise RuntimeError("document failed in an isolated process")
+
+
 def extract_quick_start(source: str, *, config_file: Path = CONFIG) -> list[tuple[str, bool]]:
     parser = _blocks(source, config_file, section="Quick Start")
     if not parser.found_section:
@@ -235,7 +258,8 @@ def main() -> None:
     elif args.blocks:
         payload = json.loads(args.blocks.read_text(encoding="utf-8"))
         for example in payload["examples"]:
-            execute(
+            execute_isolated(
+                execute,
                 example["blocks"],
                 args.expected_version or payload["version"],
                 filename=example["path"],
