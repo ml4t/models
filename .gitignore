@@ -24,6 +24,7 @@ CLAUDE.md
 /.audit-policy/
 /.audit-base/
 /audit-reports/
+/audit-baseline/
 /candidate/
 /.candidate-tools/
 /canonical-inputs/

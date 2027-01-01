@@ -1945,8 +1945,10 @@ def test_installed_contracts_run_after_inventory_failure_and_still_block_the_pro
         path = tmp_path / "tests" / name
         path.write_text(
             path.read_text() + "\ndef test_installed_contract_runs_despite_inventory_failure():\n"
+            "    import sys\n"
             "    from pathlib import Path\n"
-            f"    Path({str(marker)!r}).write_text('complete')\n"
+            f"    if Path(sys.prefix).name == {profile!r}:\n"
+            f"        Path({str(marker)!r}).write_text('complete')\n"
         )
     job = "stable-platform" if mode == "full" else "python-prerelease"
     command = next(
@@ -2343,3 +2345,147 @@ def test_failed_comparison_input_keeps_the_independent_scan_and_blocks_compariso
         (tmp_path / "pyproject.toml").write_text(metadata)
     result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_installed_renderer_dependencies_cannot_escape_strict_auditing(
+    tmp_path, bash_executable, pinned_dependency_audit
+):
+    _copy_source_and_installed_inputs(None, tmp_path)
+    project = tmp_path / "pyproject.toml"
+    metadata = project.read_text()
+    command = [
+        sys.executable,
+        "scripts/ci/test_wheel.py",
+        "candidate",
+        "--python-version",
+        sys.executable,
+        "--mode",
+        "core",
+        "--audit-dir",
+        "audit-reports",
+    ]
+    settings = {**os.environ, "UV_PYTHON": sys.executable}
+    for version, expected in (("3.1.5", 1), ("3.1.6", 0)):
+        project.write_text(metadata.replace("docs = [", f'docs = ["Jinja2=={version}",', 1))
+        subprocess.run(
+            [
+                sys.executable,
+                "scripts/ci/candidate.py",
+                "build",
+                "candidate",
+                "--python",
+                sys.executable,
+            ],
+            cwd=tmp_path,
+            env=settings,
+            check=True,
+        )
+        result = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+        (tmp_path / f"renderer-{version}.stdout").write_text(result.stdout)
+        (tmp_path / f"renderer-{version}.stderr").write_text(result.stderr)
+        assert result.returncode == 0, result.stdout + result.stderr
+        audit = subprocess.run(
+            [
+                bash_executable,
+                "scripts/ci/dependency_audit.sh",
+                "--test-tools",
+                "audit-reports/tooling",
+                "core",
+            ],
+            cwd=tmp_path,
+            env=settings,
+            capture_output=True,
+            text=True,
+        )
+        (tmp_path / f"renderer-audit-{version}.stdout").write_text(audit.stdout)
+        (tmp_path / f"renderer-audit-{version}.stderr").write_text(audit.stderr)
+        assert audit.returncode == expected, (
+            "actual renderer dependency escaped the strict gate: " + audit.stdout + audit.stderr
+        )
+        inventory = (
+            tmp_path / "audit-reports/tooling/test-tools-renderer-requirements.txt"
+        ).read_text()
+        assert f"jinja2=={version}" in inventory.lower()
+        report = json.loads((tmp_path / "audit-reports/test-tools-renderer.json").read_text())
+        dependency = next(item for item in report["dependencies"] if item["name"] == "jinja2")
+        assert bool(dependency["vulns"]) == bool(expected)
+        assert (tmp_path / "audit-reports/test-tools-core.status").read_text().strip() == "0"
+
+
+def test_develop_audit_baseline_stays_pinned_when_main_advances(tmp_path, bash_executable):
+    remote = tmp_path / "remote"
+    subprocess.run(["git", "init", "--quiet", "--initial-branch=main", str(remote)], check=True)
+    subprocess.run(["git", "-C", str(remote), "config", "user.name", "CI test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(remote), "config", "user.email", "ci@example.invalid"], check=True
+    )
+
+    def commit(value):
+        (remote / "requirements.txt").write_text(value)
+        subprocess.run(["git", "-C", str(remote), "add", "requirements.txt"], check=True)
+        subprocess.run(["git", "-C", str(remote), "commit", "--quiet", "-m", value], check=True)
+        return subprocess.check_output(
+            ["git", "-C", str(remote), "rev-parse", "HEAD"], text=True
+        ).strip()
+
+    first = commit("numpy==2.3.4")
+    working = tmp_path / "working"
+    subprocess.run(["git", "clone", "--quiet", str(remote), str(working)], check=True)
+    output = working / "github-output"
+    output.write_text("")
+    script = str(ROOT / "scripts/ci/dependency_audit.sh")
+    settings = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/develop",
+        "BASE_SHA": "a" * 40,
+        "GITHUB_OUTPUT": str(output),
+    }
+
+    def select():
+        result = subprocess.run(
+            [bash_executable, script, "--base"],
+            cwd=working,
+            env=settings,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return output.read_text().splitlines()[-1].removeprefix("sha=")
+
+    assert select() == first
+    second = commit("numpy==2.5.5")
+    assert second != first
+    assert select() == first, "a later job or attempt selected a different live main baseline"
+    retained = working / "audit-baseline/trusted-base.sha"
+    assert retained.read_text().strip() == first
+    restored = tmp_path / "restored-attempt"
+    subprocess.run(["git", "clone", "--quiet", str(remote), str(restored)], check=True)
+    restored_snapshot = restored / "audit-baseline/trusted-base.sha"
+    restored_snapshot.parent.mkdir()
+    shutil.copy2(retained, restored_snapshot)
+    working, retained = restored, restored_snapshot
+    assert select() == first, "a new attempt changed the restored baseline snapshot"
+    assert (working / "audit-reports/trusted-base.sha").read_text().strip() == first
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(working),
+            "remote",
+            "set-url",
+            "origin",
+            "http://127.0.0.1:1/unavailable.git",
+        ],
+        check=True,
+    )
+    assert select() == first, "a restored run snapshot must not consult the live remote again"
+    retained.write_text("invalid snapshot\n")
+    result = subprocess.run(
+        [bash_executable, script, "--base"],
+        cwd=working,
+        env=settings,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2, "invalid retained identity must not silently select a new base"

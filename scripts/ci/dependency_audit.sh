@@ -2,13 +2,19 @@
 set -euo pipefail
 
 if [[ "${1:-}" == --base ]]; then
-  if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != refs/heads/main && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+  snapshot=audit-baseline/trusted-base.sha
+  if [[ -f "$snapshot" ]]; then
+    BASE_SHA="$(cat "$snapshot")"
+  elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != refs/heads/main && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
     BASE_SHA="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
   fi
   [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
     printf 'Invalid trusted base SHA: expected a full lowercase commit SHA\n' >&2
     exit 2
   }
+  mkdir -p audit-reports audit-baseline
+  printf '%s\n' "$BASE_SHA" > "$snapshot"
+  printf '%s\n' "$BASE_SHA" > audit-reports/trusted-base.sha
   printf 'sha=%s\n' "$BASE_SHA" >> "$GITHUB_OUTPUT"
   exit 0
 fi
@@ -84,7 +90,7 @@ if [[ "${1:-}" == --build || "${1:-}" == --test-tools ]]; then
       printf 'Test-tool auditing accepts a directory and core/full/integration mode\n' >&2
       exit 2
     }
-    profiles=(test-tools-core)
+    profiles=(test-tools-core test-tools-renderer)
     if [[ "$3" == full ]]; then profiles+=(test-tools-all); fi
     if [[ "$3" == integration ]]; then profiles+=(test-tools-integration); fi
   fi
@@ -134,6 +140,7 @@ resolve() {
   fi
 }
 
+printf '%s\n' "${BASE_SHA:-}" > audit-reports/trusted-base.sha
 candidate_profile=candidate
 base_profile=base
 decision=decision

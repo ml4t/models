@@ -219,17 +219,23 @@ def _test_profile(
         _core_smoke(python)
         blocks = root / "readme-blocks.json"
         script = str(Path(__file__).with_name("readme_smoke.py").resolve())
+        renderer = _new_venv(root, "renderer", "3.12")
+        renderer_inventory = (
+            audit_dir / "tooling/test-tools-renderer-requirements.txt"
+            if audit_dir is not None
+            else root / "test-tools-renderer-requirements.txt"
+        )
+        try:
+            _run(["uv", "pip", "install", "--python", str(renderer), f"{wheel}[docs]"])
+        finally:
+            try:
+                _inventory(renderer, renderer_inventory)
+            except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+                inventory_failure = inventory_failure or error
+                print(f"renderer inventory failed: {error}", file=sys.stderr)
         _run(
             [
-                "uv",
-                "run",
-                "--isolated",
-                "--no-project",
-                "--python",
-                "3.12",
-                "--with",
-                f"{wheel}[docs]",
-                "python",
+                str(renderer),
                 "-I",
                 script,
                 "--readme",
