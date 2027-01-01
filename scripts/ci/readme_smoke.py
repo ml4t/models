@@ -3,21 +3,45 @@
 from __future__ import annotations
 
 import argparse
+from functools import cache
 from html.parser import HTMLParser
 from pathlib import Path
 
 import markdown
+from mkdocs.config import load_config
+from mkdocs.config.defaults import MkDocsConfig
+
+CONFIG = Path(__file__).resolve().parents[2] / "mkdocs.yml"
+
+
+@cache
+def _configuration(config_file: Path) -> MkDocsConfig:
+    config = load_config(config_file=str(config_file))
+    snippets = config.mdx_configs.get("pymdownx.snippets", {})
+    if "base_path" in snippets:
+        snippets["base_path"] = [str(config_file.parent / path) for path in snippets["base_path"]]
+    return config
 
 
 class _PythonBlocks(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, section: str | None = None) -> None:
         super().__init__()
         self.blocks: list[str] = []
         self.tags: list[tuple[str, bool]] = []
         self.source: list[str] | None = None
+        self.section = section
+        self.active = section is None
+        self.found_section = False
+        self.heading: list[str] | None = None
+        self.permalink = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         classes = (dict(attrs).get("class") or "").casefold().split()
+        if tag == "h2" and self.section is not None:
+            self.heading = []
+            self.active = False
+        if tag == "a":
+            self.permalink = "headerlink" in classes
         python = bool(self.tags and self.tags[-1][1]) or bool(
             set(classes)
             & {f"language-{name}" for name in ("python", "python3", "py", "py3", "pyi")}
@@ -29,36 +53,48 @@ class _PythonBlocks(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self.source is not None:
             self.source.append(data)
+        if self.heading is not None and not self.permalink:
+            self.heading.append(data)
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "code" and self.source is not None:
-            self.blocks.append("".join(self.source))
+            if self.active:
+                self.blocks.append("".join(self.source))
             self.source = None
+        if tag == "h2" and self.heading is not None:
+            self.active = " ".join("".join(self.heading).split()) == self.section
+            self.found_section |= self.active
+            self.heading = None
+        if tag == "a":
+            self.permalink = False
         while self.tags:
             if self.tags.pop()[0] == tag:
                 break
 
 
-def extract_python_blocks(source: str) -> list[str]:
+def _blocks(source: str, config_file: Path, section: str | None = None) -> _PythonBlocks:
+    config = _configuration(config_file.resolve())
     rendered = markdown.markdown(
         source,
-        extensions=["attr_list", "pymdownx.highlight", "pymdownx.superfences"],
-        extension_configs={"pymdownx.highlight": {"pygments_lang_class": True}},
+        extensions=config.markdown_extensions,
+        extension_configs=config.mdx_configs,
     )
-    parser = _PythonBlocks()
+    parser = _PythonBlocks(section)
     parser.feed(rendered)
-    return parser.blocks
+    return parser
 
 
-def extract_quick_start(markdown: str) -> str:
-    _, marker, remainder = markdown.partition("## Quick Start")
-    if not marker:
+def extract_python_blocks(source: str, *, config_file: Path = CONFIG) -> list[str]:
+    return _blocks(source, config_file).blocks
+
+
+def extract_quick_start(source: str, *, config_file: Path = CONFIG) -> str:
+    parser = _blocks(source, config_file, section="Quick Start")
+    if not parser.found_section:
         raise ValueError("README has no Quick Start section")
-    section = remainder.partition("\n## ")[0]
-    blocks = extract_python_blocks(section)
-    if not blocks:
+    if not parser.blocks:
         raise ValueError("README Quick Start has no Python example")
-    return "\n\n".join(blocks)
+    return "\n\n".join(parser.blocks)
 
 
 def run(readme: Path, expected_version: str) -> None:
@@ -71,7 +107,9 @@ def run(readme: Path, expected_version: str) -> None:
             f"installed version {models.__version__!r} does not match {expected_version!r}"
         )
     np.random.seed(0)
-    source = extract_quick_start(readme.read_text(encoding="utf-8"))
+    source = extract_quick_start(
+        readme.read_text(encoding="utf-8"), config_file=readme.parent / "mkdocs.yml"
+    )
     exec(compile(source, "README.md", "exec"), {"__name__": "__main__"})
 
 

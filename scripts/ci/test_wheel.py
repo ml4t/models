@@ -29,8 +29,8 @@ REPOSITORY_ONLY_TESTS = frozenset(
 DOCUMENTATION_TEST_INPUTS = (
     Path("scripts/ci/readme_smoke.py"),
     Path("README.md"),
-    Path("docs/getting-started/quickstart.md"),
-    Path("docs/user-guide/stochastic-discount-factor.md"),
+    Path("mkdocs.yml"),
+    Path("docs"),
 )
 
 
@@ -192,7 +192,7 @@ def test_wheel(
                     "pytest>=9.0.3",
                     "pytest-cov>=5.0.0",
                     "ty>=0.0.32",
-                    "pymdown-extensions[extra]>=10.0",
+                    f"{wheel}[docs]",
                 ]
             )
         else:
@@ -213,7 +213,10 @@ def test_wheel(
         for source in DOCUMENTATION_TEST_INPUTS:
             destination = root / source
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
+            if source.is_dir():
+                shutil.copytree(source, destination, dirs_exist_ok=True)
+            else:
+                shutil.copy2(source, destination)
         selected_tests = _installed_test_paths(root, mode)
         _run(
             [

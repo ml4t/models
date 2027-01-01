@@ -760,10 +760,12 @@ deep = [
     { name = "torch", marker = "python_full_version < '3.15'" },
 ]
 dev = [
+    { name = "mkdocs" },
+    { name = "mkdocs-material" },
+    { name = "mkdocstrings", extra = ["python"] },
     { name = "ml4t-specs" },
     { name = "polars" },
     { name = "pre-commit" },
-    { name = "pymdown-extensions", extra = ["extra"] },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
@@ -782,10 +784,10 @@ integration = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "ml4t-models", extra = ["docs"] },
     { name = "ml4t-specs" },
     { name = "polars" },
     { name = "pre-commit" },
-    { name = "pymdown-extensions", extra = ["extra"] },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
@@ -794,9 +796,9 @@ dev = [
     { name = "ty" },
 ]
 test = [
+    { name = "ml4t-models", extra = ["docs"] },
     { name = "ml4t-specs" },
     { name = "polars" },
-    { name = "pymdown-extensions", extra = ["extra"] },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "torch", marker = "python_full_version < '3.15'" },
@@ -804,8 +806,11 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "mkdocs", marker = "extra == 'dev'", specifier = ">=1.6,<2" },
     { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6,<2" },
+    { name = "mkdocs-material", marker = "extra == 'dev'", specifier = ">=9.5.0" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5.0" },
+    { name = "mkdocstrings", extras = ["python"], marker = "extra == 'dev'", specifier = ">=0.24.0" },
     { name = "mkdocstrings", extras = ["python"], marker = "extra == 'docs'", specifier = ">=0.24.0" },
     { name = "ml4t-specs", marker = "extra == 'all'", specifier = ">=0.2.0" },
     { name = "ml4t-specs", marker = "extra == 'dev'", specifier = ">=0.2.0" },
@@ -816,7 +821,6 @@ requires-dist = [
     { name = "polars", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "polars", marker = "extra == 'integration'", specifier = ">=1.0.0" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3.3.0" },
-    { name = "pymdown-extensions", extras = ["extra"], marker = "extra == 'dev'", specifier = ">=10.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.3" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8.0" },
@@ -829,10 +833,10 @@ provides-extras = ["all", "deep", "dev", "docs", "integration"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "ml4t-models", extras = ["docs"] },
     { name = "ml4t-specs", specifier = ">=0.2.0" },
     { name = "polars", specifier = ">=1.0.0" },
     { name = "pre-commit", specifier = ">=3.3.0" },
-    { name = "pymdown-extensions", extras = ["extra"], specifier = ">=10.0" },
     { name = "pytest", specifier = ">=9.0.3" },
     { name = "pytest-cov", specifier = ">=5.0.0" },
     { name = "ruff", specifier = ">=0.8.0" },
@@ -841,9 +845,9 @@ dev = [
     { name = "ty", specifier = ">=0.0.32" },
 ]
 test = [
+    { name = "ml4t-models", extras = ["docs"] },
     { name = "ml4t-specs", specifier = ">=0.2.0" },
     { name = "polars", specifier = ">=1.0.0" },
-    { name = "pymdown-extensions", extras = ["extra"], specifier = ">=10.0" },
     { name = "pytest", specifier = ">=9.0.3" },
     { name = "pytest-cov", specifier = ">=5.0.0" },
     { name = "torch", marker = "python_full_version < '3.15'", specifier = ">=2.13.0" },
@@ -1274,11 +1278,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/21/a9/5f0c535ba3b08fe09270c16808e053a968868242ecbd5676d4e3a488bf28/pymdown_extensions-11.0.1.tar.gz", hash = "sha256:dd2905ae6fc5b75582fafb139a1266ffc754705efa902aa50067fa7ff4f94ec0", size = 857113, upload-time = "2026-07-02T17:59:22.955Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d6/54/da572c98c0b77626a91b5d3b89f0231d8bff5125c225420908632f8b342d/pymdown_extensions-11.0.1-py3-none-any.whl", hash = "sha256:db3943a62bab7e03af1364f0c4083e64b91fb097675a4b6cceccfbe9a77e5eb2", size = 269455, upload-time = "2026-07-02T17:59:21.271Z" },
-]
-
-[package.optional-dependencies]
-extra = [
-    { name = "pygments" },
 ]
 
 [[package]]

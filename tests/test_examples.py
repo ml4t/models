@@ -26,7 +26,7 @@ def test_examples_execute(example: str) -> None:
 def test_documented_quickstart_executes(capsys: pytest.CaptureFixture[str]) -> None:
     root = Path(__file__).parents[1]
     content = (root / "docs/getting-started/quickstart.md").read_text(encoding="utf-8")
-    sources = extract_python_blocks(content)
+    sources = extract_python_blocks(content, config_file=root / "mkdocs.yml")
     assert sources, "Quickstart must contain an executable Python example"
     namespace = {"__name__": "__main__"}
     for source in sources:

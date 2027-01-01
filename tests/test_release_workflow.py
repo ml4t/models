@@ -150,7 +150,7 @@ def test_published_install_verification_retries_index_propagation(
     )
 
     assert len(commands) == 3
-    assert "ml4t-models==1.2.3" in commands[0]
+    assert "ml4t-models[docs]==1.2.3" in commands[0]
     assert commands[0][-2:] == ["--expected-version", "1.2.3"]
     assert sleeps == [7, 7]
 
@@ -463,7 +463,12 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(
 
 @pytest.fixture
 def documentation_job_inputs(tmp_path):
-    for relative in ("README.md", "tests/test_release_workflow.py", "tests/test_examples.py"):
+    for relative in (
+        "README.md",
+        "mkdocs.yml",
+        "tests/test_release_workflow.py",
+        "tests/test_examples.py",
+    ):
         destination = tmp_path / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / relative, destination)
@@ -556,6 +561,52 @@ def test_docs_job_does_not_compile_output_with_python_in_its_title(
     assert "SyntaxError" in result.stdout
 
 
+@pytest.mark.parametrize("container", ['!!! note "Example"', '??? note "Example"', '=== "Python"'])
+def test_docs_job_checks_python_inside_a_configured_site_container(
+    documentation_job_inputs, bash_executable, container
+):
+    path = documentation_job_inputs / "docs/getting-started/site-container.md"
+    path.write_text(
+        f"{container}\n\n    ```python\n    from ml4t.models import PCAConfig\n"
+        "    PCAConfig(n_factor=1)\n    ```\n"
+    )
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "TypeError" in result.stdout
+    path.write_text(path.read_text().replace("n_factor=", "n_factors="))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_docs_job_executes_pipeline_blocks_in_the_same_namespace(
+    documentation_job_inputs, bash_executable
+):
+    path = documentation_job_inputs / "docs/user-guide/latent-factor-pipelines.md"
+    path.write_text(path.read_text() + "\n```python\nassert pipeline is not None\n```\n")
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_readme_smoke_executes_a_later_quick_start_block_with_a_heading_like_comment(
+    documentation_job_inputs,
+):
+    path = documentation_job_inputs / "README.md"
+    marker = "\n## Model Families"
+    original = path.read_text()
+    assert marker in original
+    path.write_text(
+        original.replace(
+            marker,
+            "\n```python\n## Inspect the fitted model\npipeline.predcit(future)\n```\n" + marker,
+            1,
+        )
+    )
+    with pytest.raises(AttributeError, match="predcit"):
+        readme_smoke.run(path, __version__)
+    path.write_text(path.read_text().replace("predcit", "predict"))
+    readme_smoke.run(path, __version__)
+
+
 @pytest.mark.parametrize(
     ("document", "correct", "broken"),
     [
@@ -580,7 +631,9 @@ def test_docs_job_rejects_a_broken_guide_api_call(
 
 def test_documented_python_imports_resolve() -> None:
     for path in [ROOT / "README.md", *(ROOT / "docs").rglob("*.md")]:
-        for source in readme_smoke.extract_python_blocks(path.read_text(encoding="utf-8")):
+        for source in readme_smoke.extract_python_blocks(
+            path.read_text(encoding="utf-8"), config_file=ROOT / "mkdocs.yml"
+        ):
             module = ast.parse(source, filename=str(path))
             for node in ast.walk(module):
                 if isinstance(node, ast.Import | ast.ImportFrom):
@@ -590,10 +643,13 @@ def test_documented_python_imports_resolve() -> None:
 
 def test_documented_pipeline_composition_executes() -> None:
     path = ROOT / "docs/user-guide/latent-factor-pipelines.md"
-    sources = readme_smoke.extract_python_blocks(path.read_text(encoding="utf-8"))
+    sources = readme_smoke.extract_python_blocks(
+        path.read_text(encoding="utf-8"), config_file=ROOT / "mkdocs.yml"
+    )
     assert sources, "Pipeline guide must contain an executable Python example"
+    namespace = {"__name__": "__main__"}
     for source in sources:
-        exec(compile(source, str(path), "exec"), {"__name__": "__main__"})
+        exec(compile(source, str(path), "exec"), namespace)
 
 
 def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
@@ -635,7 +691,9 @@ def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
             "group_ids_n": None,
             "adjacency_nn": None,
         }
-        for source in readme_smoke.extract_python_blocks(path.read_text(encoding="utf-8")):
+        for source in readme_smoke.extract_python_blocks(
+            path.read_text(encoding="utf-8"), config_file=ROOT / "mkdocs.yml"
+        ):
             exec(compile(source, str(path), "exec"), namespace)
 
 
