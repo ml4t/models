@@ -112,6 +112,8 @@ retain their null-as-inheritance behavior; pass `calendar=None` to disable calen
 when adapting such a payload.
 
 ```python
+from ml4t.models import backtest_inputs_from_asset_forecast
+
 inputs = backtest_inputs_from_asset_forecast(
     asset_forecast,
     prices_path="prices.parquet",

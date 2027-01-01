@@ -359,13 +359,10 @@ jobs:
         run: uv run ty check
 
       - name: Rebuild wheel
+        id: rebuild
         run: >-
           uv run python scripts/ci/candidate.py build rebuilt --wheel
           --python "${{ steps.setup-python.outputs.python-path }}"
-
-      - name: Audit native build dependencies strictly
-        shell: bash
-        run: bash scripts/ci/dependency_audit.sh --build rebuilt
 
       - name: Verify platform-independent wheel contents
         run: python scripts/ci/candidate.py compare-wheel candidate rebuilt/dist
@@ -383,6 +380,11 @@ jobs:
           python scripts/ci/test_wheel.py candidate
           --python-version "${{ steps.setup-python.outputs.python-path }}"
           --mode full --audit-dir audit-reports
+
+      - name: Audit native build dependencies strictly
+        if: ${{ !cancelled() && steps.rebuild.outcome == 'success' }}
+        shell: bash
+        run: bash scripts/ci/dependency_audit.sh --build rebuilt
 
       - name: Audit installed runtime dependencies strictly
         if: ${{ !cancelled() }}

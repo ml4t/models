@@ -93,6 +93,31 @@ def extract_python_blocks(source: str, *, config_file: Path = CONFIG) -> list[st
     return _blocks(source, config_file).blocks
 
 
+def extract_document_python_blocks(path: Path, *, config_file: Path = CONFIG) -> list[str]:
+    source = path.read_text(encoding="utf-8")
+    if path.suffix != ".rst":
+        return extract_python_blocks(source, config_file=config_file)
+    from docutils import nodes
+    from docutils.core import publish_doctree
+
+    tree = publish_doctree(
+        source,
+        source_path=str(path),
+        settings_overrides={
+            "file_insertion_enabled": False,
+            "raw_enabled": False,
+            "halt_level": 2,
+        },
+    )
+    return [
+        node.astext()
+        for node in tree.findall(nodes.literal_block)
+        if {"python", "python3", "py", "py3", "pyi"}.intersection(
+            label.casefold() for label in node["classes"]
+        )
+    ]
+
+
 def extract_quick_start(source: str, *, config_file: Path = CONFIG) -> list[str]:
     parser = _blocks(source, config_file, section="Quick Start")
     if not parser.found_section:

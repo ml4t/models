@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 import yaml
 
-from ml4t.models import __version__, backtest_inputs_from_asset_forecast
+from ml4t.models import __version__
 from scripts.ci import hardware_qualification, readme_smoke, release, verify_docs_deployment
 
 ROOT = Path(__file__).parents[1]
@@ -554,7 +554,8 @@ def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(
 @pytest.fixture
 def documentation_job_inputs(tmp_path):
     for relative in (
-        "README.md",
+        *(path.name for path in ROOT.glob("*.md")),
+        *(path.name for path in ROOT.glob("*.rst")),
         "mkdocs.yml",
         "pyproject.toml",
         "scripts/ci/readme_smoke.py",
@@ -840,7 +841,13 @@ def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
         "prediction"
     ].asset_forecast
     monkeypatch.chdir(tmp_path)
-    for path in [ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md"))]:
+    paths = [
+        *ROOT.glob("*.md"),
+        *ROOT.glob("*.rst"),
+        *(ROOT / "docs").rglob("*.md"),
+        *(ROOT / "docs").rglob("*.rst"),
+    ]
+    for path in sorted(paths):
         namespace = {
             "__name__": "__main__",
             "batch": cross_section,
@@ -848,7 +855,6 @@ def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
             "val_batch": batches[1],
             "test_batch": batches[2],
             "asset_forecast": forecast,
-            "backtest_inputs_from_asset_forecast": backtest_inputs_from_asset_forecast,
             "returns_tn": portfolio.returns[0],
             "chars_tnp": portfolio.features[0],
             "context_tq": np.zeros((portfolio.features.shape[1], 2)),
@@ -862,13 +868,41 @@ def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
             "group_ids_n": None,
             "adjacency_nn": None,
         }
-        for source in readme_smoke.extract_python_blocks(
-            path.read_text(encoding="utf-8"), config_file=ROOT / "mkdocs.yml"
+        for source in readme_smoke.extract_document_python_blocks(
+            path, config_file=ROOT / "mkdocs.yml"
         ):
             exec(compile(source, str(path), "exec", dont_inherit=True), namespace)
 
 
-@pytest.mark.parametrize("document", ["README.md", "docs/getting-started/additional-example.md"])
+def test_docs_job_rejects_a_missing_calendar_handoff_import(
+    documentation_job_inputs, bash_executable
+):
+    path = documentation_job_inputs / "docs/user-guide/integration.md"
+    original = path.read_text()
+    path.write_text(
+        original.replace("from ml4t.models import backtest_inputs_from_asset_forecast\n", "", 1)
+    )
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "NameError" in result.stdout + result.stderr
+    assert "backtest_inputs_from_asset_forecast" in result.stdout + result.stderr
+    path.write_text(original)
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        "README.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CHANGELOG.md",
+        "README.rst",
+        "docs/getting-started/additional-example.md",
+        "docs/getting-started/additional-example.rst",
+    ],
+)
 def test_docs_job_rejects_an_additional_example_with_a_broken_api_call(
     documentation_job_inputs, bash_executable, document
 ):
@@ -879,6 +913,11 @@ def test_docs_job_rejects_an_additional_example_with_a_broken_api_call(
         assert marker in original
         source = "from ml4t.models import PCAModel\npipeline.predcit(future)\n"
         path.write_text(original.replace(marker, f"\n```python\n{source}```\n{marker}", 1))
+    elif path.suffix == ".rst":
+        directive = "code:: Python3" if document == "README.rst" else "code-block:: python"
+        path.write_text(
+            f".. {directive}\n\n    from ml4t.models import PCAConfig\n    PCAConfig(n_factor=1)\n"
+        )
     else:
         path.write_text(
             "```python\nfrom ml4t.models import PCAConfig\nPCAConfig(n_factor=1)\n```\n"

@@ -760,6 +760,7 @@ deep = [
     { name = "torch", marker = "python_full_version < '3.15'" },
 ]
 dev = [
+    { name = "docutils" },
     { name = "mkdocs" },
     { name = "mkdocs-material" },
     { name = "mkdocstrings", extra = ["python"] },
@@ -773,6 +774,7 @@ dev = [
     { name = "ty" },
 ]
 docs = [
+    { name = "docutils" },
     { name = "mkdocs" },
     { name = "mkdocs-material" },
     { name = "mkdocstrings", extra = ["python"] },
@@ -806,6 +808,8 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "docutils", marker = "extra == 'dev'", specifier = ">=0.23.1" },
+    { name = "docutils", marker = "extra == 'docs'", specifier = ">=0.23.1" },
     { name = "mkdocs", marker = "extra == 'dev'", specifier = ">=1.6,<2" },
     { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6,<2" },
     { name = "mkdocs-material", marker = "extra == 'dev'", specifier = ">=9.5.0" },
