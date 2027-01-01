@@ -229,6 +229,8 @@ jobs:
     name: Build Candidate
     runs-on: ubuntu-latest
     needs: [policy, lint, typecheck, coverage, docs]
+    outputs:
+      build_inputs_artifact: ${{ steps.build-inputs.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -251,23 +253,28 @@ jobs:
           uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Build candidate
+        id: canonical-build
+        if: ${{ !cancelled() && steps.setup-python.outcome == 'success' }}
         run: >-
           bash scripts/ci/dependency_audit.sh --resolve canonical-build
-          uv run python scripts/ci/candidate.py build candidate
+          "${{ steps.setup-python.outputs.python-path }}" scripts/ci/candidate.py build candidate
 
       - name: Retain canonical build inputs and diagnostics
+        id: build-inputs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: canonical-build-inputs
+          name: canonical-build-inputs-${{ github.run_attempt }}
+          overwrite: true
           path: |
             candidate/build*-requirements.*
             audit-reports/canonical-build-resolution.*
           if-no-files-found: error
 
       - name: Record candidate identity
+        if: ${{ !cancelled() && steps.canonical-build.outcome == 'success' }}
         run: >-
-          uv run python scripts/ci/candidate.py create candidate
+          "${{ steps.setup-python.outputs.python-path }}" scripts/ci/candidate.py create candidate
           --commit-sha "${{ github.sha }}"
           --git-tree "$(git rev-parse 'HEAD^{tree}')"
 
@@ -290,6 +297,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-candidate
+          overwrite: true
           path: candidate/
           if-no-files-found: error
 
@@ -321,6 +329,7 @@ jobs:
           path: candidate
 
       - name: Verify candidate identity
+        id: candidate-identity
         run: >-
           python scripts/ci/candidate.py verify candidate
           --expected-commit "${{ github.sha }}"
@@ -343,6 +352,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: audit-policy
+        if: ${{ !cancelled() }}
         with:
           repository: ml4t/ecosystem
           ref: 611285d05560e90341d069ffaf377f20b897395d # decision 0021, advisory consistency repair
@@ -376,40 +386,44 @@ jobs:
         run: uv run ty check
 
       - name: Rebuild wheel
-        if: ${{ !cancelled() && steps.development.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.setup-python.outcome == 'success' }}
         id: rebuild
         run: >-
           bash scripts/ci/dependency_audit.sh --resolve native-build
-          uv run python scripts/ci/candidate.py build rebuilt --wheel
+          "${{ steps.setup-python.outputs.python-path }}" scripts/ci/candidate.py build rebuilt --wheel
           --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Verify platform-independent wheel contents
-        if: ${{ !cancelled() && steps.rebuild.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.candidate-identity.outcome == 'success' && steps.rebuild.outcome == 'success' }}
         run: python scripts/ci/candidate.py compare-wheel candidate rebuilt/dist
 
       - name: Verify byte-identical canonical wheel
-        if: ${{ !cancelled() && steps.rebuild.outcome == 'success' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' }}
+        if: ${{ !cancelled() && steps.candidate-identity.outcome == 'success' && steps.rebuild.outcome == 'success' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' }}
         run: >-
           python scripts/ci/candidate.py compare-wheel candidate rebuilt/dist
           --require-byte-identical
 
       - name: Test installed candidate
-        if: ${{ !cancelled() && steps.development.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.candidate-identity.outcome == 'success' }}
         shell: bash
         run: >-
           bash scripts/ci/dependency_audit.sh --resolve installed
-          python scripts/ci/test_wheel.py candidate
+          "${{ steps.setup-python.outputs.python-path }}" scripts/ci/test_wheel.py candidate
           --python-version "${{ steps.setup-python.outputs.python-path }}"
           --mode full --audit-dir audit-reports
 
       - name: Audit native build dependencies strictly
-        if: ${{ !cancelled() && steps.development.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.rebuild.outcome == 'success' || steps.rebuild.outcome == 'failure') }}
         shell: bash
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: bash scripts/ci/dependency_audit.sh --build rebuilt
 
       - name: Audit installed runtime dependencies strictly
         if: ${{ !cancelled() }}
         shell: bash
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: bash scripts/ci/dependency_audit.sh --strict runtime-core audit-reports/runtime-core-requirements.txt
 
       - name: Audit installed optional runtime
@@ -434,7 +448,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-dependency-audit-${{ matrix.os }}-${{ matrix.python-version }}
+          name: native-dependency-audit-${{ matrix.os }}-${{ matrix.python-version }}-${{ github.run_attempt }}
+          overwrite: true
           path: |
             rebuilt/build*-requirements.*
             audit-reports/
@@ -459,10 +474,19 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          repository: ml4t/ecosystem
+          ref: 611285d05560e90341d069ffaf377f20b897395d # decision 0021, advisory consistency repair
+          path: .audit-policy
+          persist-credentials: false
+
       - name: Download canonical build inputs
+        if: ${{ !cancelled() && needs.build-candidate.outputs.build_inputs_artifact != '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: canonical-build-inputs
+          artifact-ids: ${{ needs.build-candidate.outputs.build_inputs_artifact }}
           path: .
 
       - name: Audit canonical build dependencies strictly
@@ -519,7 +543,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dependency-audit-${{ github.sha }}
+          name: dependency-audit-${{ github.sha }}-${{ github.run_attempt }}
+          overwrite: true
           path: audit-reports/
           if-no-files-found: error
 
@@ -610,7 +635,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: prerelease-runtime-audit-${{ matrix.os }}
+          name: prerelease-runtime-audit-${{ matrix.os }}-${{ github.run_attempt }}
+          overwrite: true
           path: audit-reports/
           if-no-files-found: error
 
@@ -643,6 +669,7 @@ jobs:
           path: candidate
 
       - name: Verify candidate identity
+        id: candidate-identity
         run: >-
           python scripts/ci/candidate.py verify candidate
           --expected-commit "${{ github.sha }}"
@@ -667,7 +694,8 @@ jobs:
         if: ${{ !cancelled() && steps.hardware.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mps-qualification
+          name: mps-qualification-${{ github.run_attempt }}
+          overwrite: true
           path: mps-qualification.json
           if-no-files-found: error
 
@@ -696,7 +724,7 @@ jobs:
 
       - name: Audit hardware core runtime strictly
         id: audit-core
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.candidate-identity.outcome == 'success' }}
         shell: bash
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
@@ -712,7 +740,7 @@ jobs:
 
       - name: Audit installed optional hardware runtime
         id: audit-optional
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.install-candidate.outcome == 'success' }}
         shell: bash
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
@@ -730,7 +758,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mps-runtime-audit
+          name: mps-runtime-audit-${{ github.run_attempt }}
+          overwrite: true
           path: audit-reports/
           if-no-files-found: error
 
@@ -779,6 +808,7 @@ jobs:
           path: candidate
 
       - name: Verify candidate identity
+        id: candidate-identity
         run: >-
           python scripts/ci/candidate.py verify candidate
           --expected-commit "${{ github.sha }}"
@@ -837,7 +867,8 @@ jobs:
         if: ${{ !cancelled() && steps.hardware.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cuda-performance-qualification
+          name: cuda-performance-qualification-${{ github.run_attempt }}
+          overwrite: true
           path: |
             cuda-qualification.json
             performance-*.json
@@ -870,7 +901,7 @@ jobs:
           persist-credentials: false
 
       - name: Audit hardware core runtime strictly
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.candidate-identity.outcome == 'success' }}
         shell: bash
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
@@ -885,7 +916,7 @@ jobs:
           bash scripts/ci/dependency_audit.sh --strict runtime-core audit-reports/runtime-core-requirements.txt
 
       - name: Audit installed optional hardware runtime
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.install-candidate.outcome == 'success' }}
         shell: bash
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
@@ -902,7 +933,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cuda-runtime-audit
+          name: cuda-runtime-audit-${{ github.run_attempt }}
+          overwrite: true
           path: audit-reports/
           if-no-files-found: error
 

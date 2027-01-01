@@ -47,15 +47,21 @@ printf '%s\n' "$setup_status" > "audit-reports/$setup_profile-scanner-setup.stat
 [[ "$setup_status" == 0 ]] || exit 2
 
 scan() {
-  local profile=$1 requirements=$2 status=0
+  local profile=$1 requirements=$2 status=0 validation_status=0
   : > "audit-reports/$profile.json"
   uv run --no-project --python "$scanner" python -m pip_audit --strict --disable-pip --no-deps \
     --progress-spinner off --format json --requirement "$requirements" \
-    --output "audit-reports/$profile.json" 2> "audit-reports/$profile.stderr" || status=$?
+    --output "audit-reports/$profile.json" > "audit-reports/$profile.stdout" \
+    2> "audit-reports/$profile.stderr" || status=$?
   printf '%s\n' "$status" > "audit-reports/$profile.status"
-  # Only vulnerability findings may proceed to comparison; malformed reports fail there.
-  [[ "$status" == 0 || "$status" == 1 ]] || return 2
-  test -s "audit-reports/$profile.json" || return 2
+  uv run --no-project --python "$scanner" python "$(dirname "${BASH_SOURCE[0]}")/candidate.py" \
+    validate-audit "audit-reports/$profile.json" "$requirements" \
+    --policy "${ML4T_DEPENDENCY_AUDIT_SCRIPT:-.audit-policy/scripts/dependency_audit.py}" \
+    > "audit-reports/$profile-validation.stdout" \
+    2> "audit-reports/$profile-validation.stderr" || validation_status=$?
+  printf '%s\n' "$validation_status" > "audit-reports/$profile-validation.status"
+  cat "audit-reports/$profile.stderr" "audit-reports/$profile-validation.stderr" >&2
+  [[ "$status" == 0 || "$status" == 1 ]] && [[ "$validation_status" == "$status" ]] || return 2
   return "$status"
 }
 
@@ -132,9 +138,10 @@ else
 fi
 candidate_status=0
 scan "$candidate_profile" "audit-reports/$candidate_profile-requirements.txt" || candidate_status=$?
+decision_status=$candidate_status
 if [[ -n "$RELEASE_VERSION" || "$GITHUB_EVENT_NAME" != pull_request && "$GITHUB_EVENT_NAME" != push || \
       "$GITHUB_EVENT_NAME" == push && "${BASE_SHA:-}" == 0000000000000000000000000000000000000000 ]]; then
-  test "$candidate_status" = 0
+  :
 else
   [[ "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && \
      "${BASE_SHA:-}" != 0000000000000000000000000000000000000000 ]] || {
@@ -144,9 +151,13 @@ else
   resolve "$base_profile" .audit-base
   base_status=0
   scan "$base_profile" "audit-reports/$base_profile-requirements.txt" || base_status=$?
-  test "$candidate_status" -le 1
-  test "$base_status" -le 1
+  [[ "$candidate_status" -le 1 && "$base_status" -le 1 ]] || exit 2
+  decision_status=0
   python .audit-policy/scripts/dependency_audit.py --scope models/contributor \
     --candidate "audit-reports/$candidate_profile.json" --baseline "audit-reports/$base_profile.json" \
-    > "audit-reports/$decision.jsonl"
+    > "audit-reports/$decision.jsonl" 2> "audit-reports/$decision.stderr" || decision_status=$?
+  printf '%s\n' "$decision_status" > "audit-reports/$decision.status"
+  cat "audit-reports/$decision.stderr" >&2
 fi
+[[ "$decision_status" -le 1 ]] || exit "$decision_status"
+test "$decision_status" = 0

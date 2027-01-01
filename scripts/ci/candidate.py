@@ -3,18 +3,60 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import runpy
 import subprocess
 import sys
 import tarfile
 import tempfile
 import tomllib
 import zipfile
+from collections import Counter
 from email.message import Message
 from email.parser import BytesParser
 from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
+
+
+class _ReportSnapshot:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.data = path.read_bytes()
+
+    def read_bytes(self) -> bytes:
+        return self.data
+
+    def __str__(self) -> str:
+        return str(self.path)
+
+
+def validate_audit(report: Path, requirements: Path, policy: Path) -> bool:
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+
+    snapshot = _ReportSnapshot(report)
+    findings = runpy.run_path(str(policy))["read_report"](snapshot)
+    expected = Counter()
+    for line in requirements.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        requirement = Requirement(line)
+        if requirement.marker is not None and not requirement.marker.evaluate():
+            continue
+        pins = list(requirement.specifier)
+        if requirement.url or len(pins) != 1 or pins[0].operator != "==":
+            raise ValueError(f"audit inventory must contain exact versions: {line}")
+        expected[(canonicalize_name(requirement.name), Version(pins[0].version))] += 1
+    actual = Counter(
+        (canonicalize_name(dependency["name"]), Version(dependency["version"]))
+        for dependency in json.loads(snapshot.data)["dependencies"]
+    )
+    if not expected or expected != actual:
+        raise ValueError(f"audit package coverage differs from exported inventory: {requirements}")
+    print(json.dumps({"packages": sum(expected.values()), "findings": len(findings)}))
+    return bool(findings)
 
 
 def freeze_requirements(destination: Path, python: str, *, exclude_project: bool = False) -> None:
@@ -313,6 +355,11 @@ def _parser() -> argparse.ArgumentParser:
     inventory_parser.add_argument("--python", required=True)
     inventory_parser.add_argument("--exclude-project", action="store_true")
 
+    audit_parser = subparsers.add_parser("validate-audit")
+    audit_parser.add_argument("report", type=Path)
+    audit_parser.add_argument("requirements", type=Path)
+    audit_parser.add_argument("--policy", type=Path, required=True)
+
     create_parser = subparsers.add_parser("create")
     create_parser.add_argument("candidate_dir", type=Path)
     create_parser.add_argument("--commit-sha", required=True)
@@ -337,6 +384,12 @@ def main() -> None:
         build(args.candidate_dir, args.python, wheel_only=args.wheel)
     elif args.command == "inventory":
         freeze_requirements(args.destination, args.python, exclude_project=args.exclude_project)
+    elif args.command == "validate-audit":
+        try:
+            sys.exit(int(validate_audit(args.report, args.requirements, args.policy)))
+        except (KeyError, ValueError, TypeError, OSError, ImportError) as error:
+            print(f"Invalid dependency audit: {error}", file=sys.stderr)
+            sys.exit(2)
     elif args.command == "create":
         create(args.candidate_dir, args.commit_sha, args.git_tree)
     elif args.command == "verify":

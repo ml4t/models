@@ -24,6 +24,14 @@ ROOT = Path(__file__).parents[1]
 COMMIT = "a" * 40
 
 
+@pytest.fixture(autouse=True)
+def absolute_dependency_policy_path(monkeypatch):
+    variable = "ML4T_DEPENDENCY_AUDIT_SCRIPT"
+    path = Path(os.environ.get(variable, ROOT / ".audit-policy/scripts/dependency_audit.py"))
+    if variable in os.environ or path.is_file():
+        monkeypatch.setenv(variable, str(path.resolve()))
+
+
 def _workflow(name: str) -> dict:
     value = yaml.load(
         (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"),
@@ -561,7 +569,7 @@ def _build_phase_project(tmp_path, exact_pins):
 
 @pytest.mark.parametrize("exact_pins", [False, True])
 def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(
-    tmp_path, bash_executable, exact_pins
+    tmp_path, bash_executable, exact_pins, pinned_dependency_audit
 ):
     _build_phase_project(tmp_path, exact_pins)
     scripts = tmp_path / "scripts/ci"
@@ -603,7 +611,7 @@ def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(
 
 @pytest.mark.parametrize("native", [False, True])
 def test_build_backend_failure_preserves_actual_phase_inventories_and_audits(
-    tmp_path, bash_executable, native
+    tmp_path, bash_executable, native, pinned_dependency_audit
 ):
     _build_phase_project(tmp_path, True)
     hook = tmp_path / "hatch_build.py"
@@ -1163,6 +1171,160 @@ def test_docs_job_checks_console_api_output_and_core_dependency_isolation(
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("document", ["README.md", "docs/getting-started/console-flags.md"])
+def test_console_annotations_do_not_inherit_flags_from_plain_code(
+    documentation_job_inputs, bash_executable, document
+):
+    path = documentation_job_inputs / document
+    original = path.read_text() if path.exists() else ""
+    block = (
+        "\n```python\nfrom __future__ import annotations\n```\n"
+        "```pycon\n>>> def annotated(value: MissingConsoleAnnotation):\n...     return value\n"
+        ">>> annotated.__annotations__\n{'value': 'MissingConsoleAnnotation'}\n```\n"
+    )
+
+    def write_example(text):
+        path.write_text(
+            original.replace("\n## Model Families", text + "\n## Model Families", 1)
+            if document == "README.md"
+            else original + text
+        )
+
+    write_example(block)
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    (documentation_job_inputs / "console-flags.stdout").write_text(result.stdout)
+    (documentation_job_inputs / "console-flags.stderr").write_text(result.stderr)
+    assert result.returncode != 0, "plain-code future imports leaked into the console"
+    assert "MissingConsoleAnnotation" in result.stdout + result.stderr
+    write_example(
+        block.replace(
+            "```pycon\n", "```pycon\n>>> from __future__ import annotations # doctest: +SKIP\n"
+        )
+    )
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode != 0, "a skipped console import changed subsequent compiler flags"
+    write_example(block.replace("```pycon\n", "```pycon\n>>> from __future__ import annotations\n"))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+    write_example(
+        block.replace(
+            "```pycon\n", "```pycon\n>>> from __future__ import annotations\n```\n```pycon\n"
+        )
+    )
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("profile", ["runtime", "minimum", "build", "optional-release"])
+def test_audits_reject_empty_inventory_from_a_real_environment(
+    tmp_path, bash_executable, pinned_dependency_audit, profile
+):
+    from scripts.ci import candidate
+
+    environment = tmp_path / "empty-environment"
+    subprocess.run(["uv", "venv", str(environment), "--python", sys.executable], check=True)
+    requirements = tmp_path / "empty-requirements.txt"
+    candidate.freeze_requirements(requirements, str(environment), exclude_project=True)
+    assert not requirements.read_text().strip()
+    script = str(ROOT / "scripts/ci/dependency_audit.sh")
+    if profile == "build":
+        for phase in ["build", "build-wheel-hook", "build-sdist", "build-sdist-hook"]:
+            shutil.copy2(requirements, tmp_path / f"{phase}-requirements.txt")
+        arguments = ["--build", str(tmp_path), "sdist"]
+    elif profile == "optional-release":
+        arguments = ["--optional", "runtime-all", str(requirements)]
+    else:
+        arguments = ["--strict", profile, str(requirements)]
+    settings = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "ML4T_DEPENDENCY_AUDIT_SCRIPT": str(pinned_dependency_audit.resolve()),
+        "RELEASE_VERSION": "0.0.1",
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+    }
+    result = subprocess.run(
+        [bash_executable, script, *arguments],
+        cwd=tmp_path,
+        env=settings,
+        capture_output=True,
+        text=True,
+    )
+    (tmp_path / "empty-scan.stdout").write_text(result.stdout)
+    (tmp_path / "empty-scan.stderr").write_text(result.stderr)
+    assert result.returncode == 2, "an empty exported inventory passed the production scanner"
+    reports = tmp_path / "audit-reports"
+    name = "runtime-all-candidate" if profile == "optional-release" else profile
+    assert (reports / f"{name}.status").read_text().strip() == "0"
+    assert (reports / f"{name}-validation.status").read_text().strip() == "2"
+    assert (reports / f"{name}-validation.stderr").read_text()
+    assert (reports / f"{name}.stdout").is_file()
+    subprocess.run(
+        ["uv", "pip", "install", "--python", str(environment), f"numpy=={np.__version__}"],
+        check=True,
+    )
+    candidate.freeze_requirements(requirements, str(environment), exclude_project=True)
+    if profile == "build":
+        for phase in ["build", "build-wheel-hook", "build-sdist", "build-sdist-hook"]:
+            shutil.copy2(requirements, tmp_path / f"{phase}-requirements.txt")
+    result = subprocess.run(
+        [bash_executable, script, *arguments],
+        cwd=tmp_path,
+        env=settings,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_strict_scan_rejects_a_report_that_omits_an_exported_package(
+    tmp_path, bash_executable, pinned_dependency_audit
+):
+    from scripts.ci import candidate
+
+    _copy_audit_inputs(None, tmp_path)
+    environment = tmp_path / "runtime"
+    subprocess.run(["uv", "venv", str(environment), "--python", sys.executable], check=True)
+    subprocess.run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            str(environment),
+            f"numpy=={np.__version__}",
+            "packaging",
+        ],
+        check=True,
+    )
+    requirements = tmp_path / "requirements.txt"
+    candidate.freeze_requirements(requirements, str(environment), exclude_project=True)
+    (tmp_path / "filtered-requirements.txt").write_text(f"numpy=={np.__version__}\n")
+    script = tmp_path / "scripts/ci/dependency_audit.sh"
+    original = script.read_text()
+    script.write_text(
+        original.replace(
+            '--requirement "$requirements"', "--requirement filtered-requirements.txt", 1
+        )
+    )
+    settings = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "ML4T_DEPENDENCY_AUDIT_SCRIPT": str(pinned_dependency_audit.resolve()),
+    }
+    command = [bash_executable, str(script), "--strict", "runtime", str(requirements)]
+    result = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    assert result.returncode == 2, (
+        "scanner omitted packaging but the strict gate accepted its report"
+    )
+    reports = tmp_path / "audit-reports"
+    (reports / "omitted-package.stdout").write_text(result.stdout)
+    (reports / "omitted-package.stderr").write_text(result.stderr)
+    assert "coverage" in (reports / "runtime-validation.stderr").read_text()
+    script.write_text(original)
+    result = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("failure", ["interpreter", "index"])
 def test_audit_retains_real_scanner_setup_failure(tmp_path, bash_executable, failure):
     environment = {**os.environ, "UV_PYTHON": sys.executable}
@@ -1222,7 +1384,7 @@ def test_docs_job_rejects_broken_python_inside_markdown_containers(
 
 
 def test_later_audit_preserves_the_setup_failure_that_blocked_an_earlier_profile(
-    tmp_path, bash_executable
+    tmp_path, bash_executable, pinned_dependency_audit
 ):
     script = ROOT / "scripts/ci/dependency_audit.sh"
     result = subprocess.run(
@@ -1306,7 +1468,7 @@ def _run_runtime_audit(directory, bash_executable, profile, environment):
 
 
 def test_minimum_audit_excludes_test_and_scanner_dependencies(
-    candidate_dir, tmp_path, bash_executable
+    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
 ):
     _copy_audit_inputs(candidate_dir, tmp_path)
     interpreter = subprocess.check_output(["uv", "python", "find", "3.12"], text=True).strip()
@@ -1325,7 +1487,7 @@ def test_minimum_audit_excludes_test_and_scanner_dependencies(
 
 
 def test_build_audit_survives_a_runtime_artifact_install_failure(
-    candidate_dir, tmp_path, bash_executable
+    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
 ):
     _copy_audit_inputs(candidate_dir, tmp_path)
     wheel = next((tmp_path / "candidate/dist").glob("*.whl"))
@@ -1376,6 +1538,56 @@ def _copy_installed_inputs(candidate_dir, directory):
         shutil.copy2(ROOT / relative, directory / relative)
     for name in ("tests", "examples", "docs"):
         shutil.copytree(ROOT / name, directory / name)
+
+
+def test_native_artifact_checks_survive_a_broken_contributor_dependency(
+    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
+):
+    _copy_installed_inputs(candidate_dir, tmp_path)
+    shutil.copytree(ROOT / "src", tmp_path / "src")
+    for name in ("pyproject.toml", "uv.lock", "LICENSE", "SECURITY.md", "CHANGELOG.md"):
+        shutil.copy2(ROOT / name, tmp_path / name)
+    project = tmp_path / "pyproject.toml"
+    metadata = project.read_text()
+    project.write_text(
+        metadata.replace(
+            "dev = [\n    { include-group",
+            'dev = [\n    "missing-ci-contributor-probe==0",\n    { include-group',
+            1,
+        )
+    )
+    settings = {**os.environ, "UV_PYTHON": sys.executable, "UV_NO_SYNC": "0"}
+    sync = subprocess.run(
+        ["uv", "sync", "--locked", "--dev", "--python", sys.executable],
+        cwd=tmp_path,
+        env={**settings, "UV_OFFLINE": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert sync.returncode != 0
+    (tmp_path / "failed-development.stdout").write_text(sync.stdout)
+    (tmp_path / "failed-development.stderr").write_text(sync.stderr)
+    steps = _workflow("ci.yml")["jobs"]["stable-platform"]["steps"]
+    for name in [
+        "Rebuild wheel",
+        "Test installed candidate",
+        "Audit native build dependencies strictly",
+    ]:
+        command = next(step["run"] for step in steps if step.get("name") == name)
+        command = command.replace("${{ steps.setup-python.outputs.python-path }}", sys.executable)
+        result = subprocess.run(
+            [bash_executable, "-e", "-c", command],
+            cwd=tmp_path,
+            env=settings,
+            capture_output=True,
+            text=True,
+        )
+        label = name.lower().replace(" ", "-")
+        (tmp_path / f"{label}.stdout").write_text(result.stdout)
+        (tmp_path / f"{label}.stderr").write_text(result.stderr)
+        assert result.returncode == 0, result.stdout + result.stderr
+    profiles = json.loads((tmp_path / "audit-reports/installed-profiles.json").read_text())
+    assert profiles == {"core": "success", "full": "success"}
 
 
 @pytest.mark.parametrize("mode", ["full", "integration"])
@@ -1469,7 +1681,7 @@ def test_installed_contracts_run_after_inventory_failure_and_still_block_the_pro
 
 
 def test_prerelease_candidate_executes_installed_integration_contracts(
-    candidate_dir, tmp_path, bash_executable
+    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
 ):
     _copy_installed_inputs(candidate_dir, tmp_path)
     marker = tmp_path / "integration-executed.json"
@@ -1638,12 +1850,22 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
         assert result.returncode == expected, result.stdout + result.stderr
 
     audit(0)
+    assert (reports / f"{profile}-decision.status").read_text().strip() == "0"
+    assert (reports / f"{profile}-decision.stderr").is_file()
     decision = (reports / f"{profile}-decision.jsonl").read_text()
     assert "report: existing optional finding" in decision
     assert '"package": "jinja2"' in decision
     baseline.write_text(metadata.replace("3.1.5", "3.1.6"))
     audit(1)
+    assert (reports / f"{profile}-decision.status").read_text().strip() == "1"
     assert "block: new finding" in (reports / f"{profile}-decision.jsonl").read_text()
+    script = tmp_path / "scripts/ci/dependency_audit.sh"
+    original_script = script.read_text()
+    script.write_text(original_script.replace("    --candidate ", "    --invalid-candidate ", 1))
+    audit(2)
+    assert (reports / f"{profile}-decision.status").read_text().strip() == "2"
+    assert "--candidate" in (reports / f"{profile}-decision.stderr").read_text()
+    script.write_text(original_script)
     baseline.write_text(metadata)
     env["RELEASE_VERSION"] = "0.1.6"
     audit(1)
