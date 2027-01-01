@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import json
 from functools import cache
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import markdown
-from mkdocs.config import load_config
-from mkdocs.config.defaults import MkDocsConfig
+if TYPE_CHECKING:
+    from mkdocs.config.defaults import MkDocsConfig
 
 CONFIG = Path(__file__).resolve().parents[2] / "mkdocs.yml"
 
 
 @cache
 def _configuration(config_file: Path) -> MkDocsConfig:
+    from mkdocs.config import load_config
+
     config = load_config(config_file=str(config_file))
     snippets = config.mdx_configs.get("pymdownx.snippets", {})
     if "base_path" in snippets:
@@ -73,6 +76,8 @@ class _PythonBlocks(HTMLParser):
 
 
 def _blocks(source: str, config_file: Path, section: str | None = None) -> _PythonBlocks:
+    import markdown
+
     config = _configuration(config_file.resolve())
     rendered = markdown.markdown(
         source,
@@ -88,16 +93,16 @@ def extract_python_blocks(source: str, *, config_file: Path = CONFIG) -> list[st
     return _blocks(source, config_file).blocks
 
 
-def extract_quick_start(source: str, *, config_file: Path = CONFIG) -> str:
+def extract_quick_start(source: str, *, config_file: Path = CONFIG) -> list[str]:
     parser = _blocks(source, config_file, section="Quick Start")
     if not parser.found_section:
         raise ValueError("README has no Quick Start section")
     if not parser.blocks:
         raise ValueError("README Quick Start has no Python example")
-    return "\n\n".join(parser.blocks)
+    return parser.blocks
 
 
-def run(readme: Path, expected_version: str) -> None:
+def execute(blocks: list[str], expected_version: str) -> None:
     import numpy as np
 
     import ml4t.models as models
@@ -107,18 +112,42 @@ def run(readme: Path, expected_version: str) -> None:
             f"installed version {models.__version__!r} does not match {expected_version!r}"
         )
     np.random.seed(0)
-    source = extract_quick_start(
+    namespace = {"__name__": "__main__"}
+    for source in blocks:
+        exec(compile(source, "README.md", "exec"), namespace)
+
+
+def run(readme: Path, expected_version: str) -> None:
+    blocks = extract_quick_start(
         readme.read_text(encoding="utf-8"), config_file=readme.parent / "mkdocs.yml"
     )
-    exec(compile(source, "README.md", "exec"), {"__name__": "__main__"})
+    execute(blocks, expected_version)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--expected-version", required=True)
+    parser.add_argument("--expected-version")
     parser.add_argument("--readme", type=Path, default=Path(__file__).parents[2] / "README.md")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--write-blocks", type=Path)
+    mode.add_argument("--blocks", type=Path)
     args = parser.parse_args()
-    run(args.readme, args.expected_version)
+    if args.write_blocks:
+        from importlib.metadata import version
+
+        blocks = extract_quick_start(
+            args.readme.read_text(encoding="utf-8"), config_file=args.readme.parent / "mkdocs.yml"
+        )
+        args.write_blocks.write_text(
+            json.dumps({"version": version("ml4t-models"), "blocks": blocks}), encoding="utf-8"
+        )
+    elif args.blocks:
+        payload = json.loads(args.blocks.read_text(encoding="utf-8"))
+        execute(payload["blocks"], args.expected_version or payload["version"])
+    else:
+        if args.expected_version is None:
+            parser.error("--expected-version is required when executing the README directly")
+        run(args.readme, args.expected_version)
 
 
 if __name__ == "__main__":

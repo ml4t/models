@@ -129,6 +129,7 @@ def test_published_install_verification_retries_index_propagation(
             subprocess.CompletedProcess([], 1),
             subprocess.CompletedProcess([], 1),
             subprocess.CompletedProcess([], 0),
+            subprocess.CompletedProcess([], 0),
         )
     )
     commands: list[list[str]] = []
@@ -149,9 +150,10 @@ def test_published_install_verification_retries_index_propagation(
         retry_seconds=7,
     )
 
-    assert len(commands) == 3
+    assert len(commands) == 4
     assert "ml4t-models[docs]==1.2.3" in commands[0]
-    assert commands[0][-2:] == ["--expected-version", "1.2.3"]
+    assert "ml4t-models==1.2.3" in commands[-1]
+    assert commands[-1][-2:] == ["--expected-version", "1.2.3"]
     assert sleeps == [7, 7]
 
 
@@ -604,6 +606,24 @@ def test_readme_smoke_executes_a_later_quick_start_block_with_a_heading_like_com
     with pytest.raises(AttributeError, match="predcit"):
         readme_smoke.run(path, __version__)
     path.write_text(path.read_text().replace("predcit", "predict"))
+    readme_smoke.run(path, __version__)
+
+
+def test_readme_smoke_compiles_follow_on_future_imports_as_separate_blocks(
+    documentation_job_inputs,
+):
+    path = documentation_job_inputs / "README.md"
+    marker = "\n## Model Families"
+    original = path.read_text()
+    assert marker in original
+    path.write_text(
+        original.replace(
+            marker,
+            "\n```python\nfrom __future__ import annotations\nassert pipeline is not None\n```\n"
+            + marker,
+            1,
+        )
+    )
     readme_smoke.run(path, __version__)
 
 

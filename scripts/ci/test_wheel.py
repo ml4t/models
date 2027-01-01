@@ -166,6 +166,28 @@ def test_wheel(
         if audit_dir is not None:
             _inventory(core_python, audit_dir / "runtime-core-requirements.txt")
         _core_smoke(core_python)
+        blocks = root / "readme-blocks.json"
+        script = str(Path(__file__).with_name("readme_smoke.py").resolve())
+        _run(
+            [
+                "uv",
+                "run",
+                "--isolated",
+                "--no-project",
+                "--python",
+                "3.12",
+                "--with",
+                f"{wheel}[docs]",
+                "python",
+                "-I",
+                script,
+                "--readme",
+                str(Path("README.md").resolve()),
+                "--write-blocks",
+                str(blocks),
+            ]
+        )
+        _run([str(core_python), "-I", script, "--blocks", str(blocks)])
 
         test_python = core_python
         if mode == "full":
