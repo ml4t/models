@@ -110,7 +110,7 @@ def extract_document_python_blocks(path: Path, *, config_file: Path = CONFIG) ->
         },
     )
     return [
-        node.astext()
+        node.rawsource
         for node in tree.findall(nodes.literal_block)
         if {"python", "python3", "py", "py3", "pyi"}.intersection(
             label.casefold() for label in node["classes"]

@@ -314,12 +314,14 @@ jobs:
           --expected-commit "${{ github.sha }}"
 
       - name: Install development environment
+        id: development
         shell: bash
         run: |
           echo "UV_PYTHON=${{ steps.setup-python.outputs.python-path }}" >> "$GITHUB_ENV"
           uv sync --locked --dev --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Check out gate implementation for workflow tests
+        id: gate-policy
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ml4t/ecosystem
@@ -328,6 +330,7 @@ jobs:
           persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: audit-policy
         with:
           repository: ml4t/ecosystem
           ref: 611285d05560e90341d069ffaf377f20b897395d # decision 0021, advisory consistency repair
@@ -350,30 +353,35 @@ jobs:
           persist-credentials: false
 
       - name: Run source tests
+        if: ${{ !cancelled() && steps.development.outcome == 'success' && steps.gate-policy.outcome == 'success' && steps.audit-policy.outcome == 'success' }}
         env:
           ML4T_CI_POLICY_SCRIPT: .ci-policy/scripts/ci_policy.py
           ML4T_DEPENDENCY_AUDIT_SCRIPT: .audit-policy/scripts/dependency_audit.py
         run: uv run pytest tests/ -q --tb=short
 
       - name: Run type check
+        if: ${{ !cancelled() && steps.development.outcome == 'success' }}
         run: uv run ty check
 
       - name: Rebuild wheel
+        if: ${{ !cancelled() && steps.development.outcome == 'success' }}
         id: rebuild
         run: >-
           uv run python scripts/ci/candidate.py build rebuilt --wheel
           --python "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Verify platform-independent wheel contents
+        if: ${{ !cancelled() && steps.rebuild.outcome == 'success' }}
         run: python scripts/ci/candidate.py compare-wheel candidate rebuilt/dist
 
       - name: Verify byte-identical canonical wheel
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        if: ${{ !cancelled() && steps.rebuild.outcome == 'success' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' }}
         run: >-
           python scripts/ci/candidate.py compare-wheel candidate rebuilt/dist
           --require-byte-identical
 
       - name: Test installed candidate
+        if: ${{ !cancelled() && steps.development.outcome == 'success' }}
         shell: bash
         run: >-
           bash scripts/ci/dependency_audit.sh --resolve installed
@@ -517,6 +525,7 @@ jobs:
           path: candidate
 
       - name: Verify candidate identity
+        id: candidate-identity
         run: >-
           python scripts/ci/candidate.py verify candidate
           --expected-commit "${{ github.sha }}"
@@ -544,6 +553,7 @@ jobs:
           persist-credentials: false
 
       - name: Test installed core and integration candidate
+        if: ${{ !cancelled() && steps.candidate-identity.outcome == 'success' }}
         shell: bash
         run: >-
           bash scripts/ci/dependency_audit.sh --resolve installed-integration

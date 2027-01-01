@@ -915,8 +915,9 @@ def test_docs_job_rejects_an_additional_example_with_a_broken_api_call(
         path.write_text(original.replace(marker, f"\n```python\n{source}```\n{marker}", 1))
     elif path.suffix == ".rst":
         directive = "code:: Python3" if document == "README.rst" else "code-block:: python"
+        options = "" if document == "README.rst" else "\n    :number-lines: 7"
         path.write_text(
-            f".. {directive}\n\n    from ml4t.models import PCAConfig\n    PCAConfig(n_factor=1)\n"
+            f".. {directive}{options}\n\n    from ml4t.models import PCAConfig\n    PCAConfig(n_factor=1)\n"
         )
     else:
         path.write_text(
