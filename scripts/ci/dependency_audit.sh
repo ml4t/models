@@ -42,6 +42,15 @@ if [[ "${1:-}" == --resolve ]]; then
   exit 0
 fi
 
+trusted_uv() {
+  local variable
+  local options=()
+  while IFS= read -r variable; do
+    case "$variable" in UV_*|PIP_*) options+=(-u "$variable");; esac
+  done < <(compgen -e)
+  env "${options[@]}" uv --no-config "$@"
+}
+
 scanner="$PWD/.venv-audit-scanner"
 setup_profile=contributor
 if [[ "${1:-}" == --strict || "${1:-}" == --optional ]]; then setup_profile=$2; fi
@@ -49,9 +58,9 @@ if [[ "${1:-}" == --build ]]; then setup_profile=build; fi
 if [[ "${1:-}" == --test-tools ]]; then setup_profile=test-tools; fi
 setup_scanner() {
   if [[ ! -d "$scanner" ]]; then
-    uv venv "$scanner" --python "$UV_PYTHON" || return "$?"
+    trusted_uv venv "$scanner" --python "$UV_PYTHON" || return "$?"
   fi
-  uv pip install --python "$scanner" pip-audit
+  trusted_uv pip install --python "$scanner" --default-index https://pypi.org/simple pip-audit
 }
 setup_status=0
 setup_scanner > "audit-reports/$setup_profile-scanner-setup.stdout" \
@@ -62,12 +71,12 @@ printf '%s\n' "$setup_status" > "audit-reports/$setup_profile-scanner-setup.stat
 scan() {
   local profile=$1 requirements=$2 status=0 validation_status=0
   : > "audit-reports/$profile.json"
-  uv run --no-project --python "$scanner" python -m pip_audit --strict --disable-pip --no-deps \
+  trusted_uv run --no-project --python "$scanner" python -m pip_audit --strict --disable-pip --no-deps \
     --progress-spinner off --format json --requirement "$requirements" \
     --output "audit-reports/$profile.json" > "audit-reports/$profile.stdout" \
     2> "audit-reports/$profile.stderr" || status=$?
   printf '%s\n' "$status" > "audit-reports/$profile.status"
-  uv run --no-project --python "$scanner" python "$(dirname "${BASH_SOURCE[0]}")/candidate.py" \
+  trusted_uv run --no-project --python "$scanner" python "$(dirname "${BASH_SOURCE[0]}")/candidate.py" \
     validate-audit "audit-reports/$profile.json" "$requirements" \
     --policy "${ML4T_DEPENDENCY_AUDIT_SCRIPT:-.audit-policy/scripts/dependency_audit.py}" \
     > "audit-reports/$profile-validation.stdout" \
@@ -120,9 +129,17 @@ resolve_contributor() {
   uv pip freeze --python "$project/.venv" --exclude ml4t-models > "audit-reports/$profile-requirements.txt"
 }
 
-resolve_optional() {
-  local project=$1 profile=$2 extra=$3
-  python - "$project/pyproject.toml" <<'PYTHON' || return "$?"
+resolve_base() (
+  local profile=$1 project=$2 extra=${3:-} directory requirements
+  requirements="$PWD/audit-reports/$profile-requirements.txt"
+  directory="$(cd "${RUNNER_TEMP:-${TMPDIR:-/tmp}}" && mktemp -d "$PWD/ml4t-audit.XXXXXX")" || return "$?"
+  trap 'rm -rf -- "$directory"' EXIT
+  git -C "$project" archive "$BASE_SHA" | tar -x -C "$directory" || return "$?"
+  if [[ -z "$extra" ]]; then
+    trusted_uv --directory "$directory" export --frozen --no-default-groups --group dev --extra docs \
+      --no-emit-project --no-hashes --no-header --no-annotate --output-file "$requirements"
+  else
+    python - "$directory/pyproject.toml" <<'PYTHON' || return 2
 import sys, tomllib
 from pathlib import Path
 
@@ -130,17 +147,21 @@ project = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["project"
 if {"dependencies", "optional-dependencies"}.intersection(project.get("dynamic", [])):
     raise ValueError("Trusted-base dependency auditing requires static dependency metadata")
 PYTHON
-  uv pip compile "$project/pyproject.toml" --extra "$extra" \
-    --python "$UV_PYTHON" --no-annotate --no-header \
-    --output-file "audit-reports/$profile-requirements.txt"
-}
+    trusted_uv --directory "$directory" pip compile "$directory/pyproject.toml" --extra "$extra" \
+      --no-sources --default-index https://pypi.org/simple --index-strategy first-index \
+      --resolution highest --upgrade --python "$UV_PYTHON" --no-annotate --no-header \
+      --output-file "$requirements"
+  fi
+)
 
 resolve() {
   local profile=$1 project=$2
   if [[ "$profile" == runtime-all-base || "$profile" == runtime-integration-base ]]; then
     local extra=${profile#runtime-}
     extra=${extra%-base}
-    record_resolution "$profile" resolve_optional "$project" "$profile" "$extra"
+    record_resolution "$profile" resolve_base "$profile" "$project" "$extra"
+  elif [[ "$profile" == base ]]; then
+    record_resolution "$profile" resolve_base "$profile" "$project"
   else
     record_resolution "$profile" resolve_contributor "$profile" "$project"
   fi

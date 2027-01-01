@@ -263,7 +263,7 @@ jobs:
             tests/test_release_workflow.py::test_documented_pipeline_composition_executes \
             tests/test_release_workflow.py::test_documented_markdown_examples_execute
 
-      - name: Check root documentation links
+      - name: Check documentation links
         if: ${{ !cancelled() && steps.docs-dependencies.outcome == 'success' }}
         run: uv run python scripts/ci/readme_smoke.py --check-links
 

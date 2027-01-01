@@ -296,17 +296,22 @@ def _test_profile(
 
 def _test_contracts(test_python: Path, root: Path, mode: str) -> None:
     selected_tests = _installed_test_paths(root, mode)
-    _run(
-        [
-            str(test_python),
-            "-m",
-            "pytest",
-            *selected_tests,
-            "-q",
-            "--tb=short",
-        ],
-        cwd=root,
-    )
+    failure = None
+    try:
+        _run(
+            [
+                str(test_python),
+                "-m",
+                "pytest",
+                *selected_tests,
+                "-q",
+                "--tb=short",
+            ],
+            cwd=root,
+        )
+    except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+        failure = error
+        print(f"{mode} installed API contracts failed: {error}", file=sys.stderr)
     consumer = root / "typed_consumer.py"
     consumer.write_text(
         "from ml4t.models import PCAConfig\n"
@@ -315,6 +320,8 @@ def _test_contracts(test_python: Path, root: Path, mode: str) -> None:
         encoding="utf-8",
     )
     _check_consumer_types(test_python, consumer, root)
+    if failure is not None:
+        raise failure
 
 
 def main() -> None:

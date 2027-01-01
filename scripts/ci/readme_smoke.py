@@ -143,13 +143,14 @@ def _document_links(path: Path, config_file: Path) -> tuple[list[str], set[str]]
     return parser.links, parser.ids
 
 
-def check_root_links(root: Path) -> None:
+def check_documentation_links(root: Path) -> None:
     root = root.resolve()
     documents = [
         root / name
         for name in ("README.md", "README.rst", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md")
         if (root / name).is_file()
     ]
+    documents.extend(sorted((root / "docs").rglob("*.rst")))
     if not documents:
         raise ValueError(f"No root documentation in {root}")
     config = root / "mkdocs.yml"
@@ -296,7 +297,7 @@ def main() -> None:
     mode.add_argument("--blocks", type=Path)
     args = parser.parse_args()
     if args.check_links:
-        check_root_links(args.readme.parent)
+        check_documentation_links(args.readme.parent)
     elif args.write_blocks:
         from importlib.metadata import version
 

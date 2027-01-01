@@ -4,6 +4,10 @@ site_url: https://www.ml4trading.io/docs/models/
 repo_url: https://github.com/ml4t/models
 repo_name: ml4t/models
 
+validation:
+  links:
+    anchors: warn
+
 exclude_docs: |
   /_includes/
 

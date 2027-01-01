@@ -714,7 +714,9 @@ def _run_documentation_job(directory, bash_executable, *, core_only=False):
     if core_only:
         command = command.split("uv run pytest", 1)[0]
     command += "\n" + "\n".join(
-        step["run"] for step in job["steps"] if step.get("name") == "Check root documentation links"
+        step["run"]
+        for step in job["steps"]
+        if step.get("name") in {"Check root documentation links", "Check documentation links"}
     )
     return subprocess.run(
         [bash_executable, "-e", "-c", command],
@@ -1574,19 +1576,23 @@ def test_strict_scan_rejects_a_report_that_omits_an_exported_package(
 
 @pytest.mark.parametrize("failure", ["interpreter", "index"])
 def test_audit_retains_real_scanner_setup_failure(tmp_path, bash_executable, failure):
+    _copy_audit_inputs(None, tmp_path)
+    script = tmp_path / "scripts/ci/dependency_audit.sh"
     environment = {**os.environ, "UV_PYTHON": sys.executable}
     if failure == "interpreter":
         environment["UV_PYTHON"] = str(tmp_path / "missing-interpreter")
     else:
-        environment.update(
-            UV_DEFAULT_INDEX="http://127.0.0.1:1/simple",
-            UV_HTTP_RETRIES="0",
-            UV_HTTP_TIMEOUT="1",
+        script.write_text(
+            script.read_text().replace(
+                "--default-index https://pypi.org/simple pip-audit",
+                "--default-index http://127.0.0.1:1/simple --no-cache pip-audit",
+                1,
+            )
         )
     result = subprocess.run(
         [
             bash_executable,
-            str(ROOT / "scripts/ci/dependency_audit.sh"),
+            str(script),
             "--strict",
             "runtime",
             "unused.txt",
@@ -1600,6 +1606,46 @@ def test_audit_retains_real_scanner_setup_failure(tmp_path, bash_executable, fai
     reports = tmp_path / "audit-reports"
     assert int((reports / "runtime-scanner-setup.status").read_text()) != 0
     assert (reports / "runtime-scanner-setup.stderr").read_text()
+
+
+@pytest.mark.parametrize("setting", ["file", "environment"])
+def test_candidate_index_settings_cannot_change_the_trusted_scanner(
+    tmp_path, bash_executable, pinned_dependency_audit, setting
+):
+    _copy_audit_inputs(None, tmp_path)
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("packaging==25.0\n")
+    environment = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "UV_HTTP_RETRIES": "0",
+        "UV_HTTP_TIMEOUT": "1",
+        "ML4T_DEPENDENCY_AUDIT_SCRIPT": str(pinned_dependency_audit.resolve()),
+    }
+    if setting == "file":
+        (tmp_path / "uv.toml").write_text('[pip]\nindex-url="http://127.0.0.1:1/simple"\n')
+    else:
+        environment["UV_DEFAULT_INDEX"] = "http://127.0.0.1:1/simple"
+    result = subprocess.run(
+        [
+            bash_executable,
+            "scripts/ci/dependency_audit.sh",
+            "--strict",
+            "runtime",
+            str(requirements),
+        ],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    (tmp_path / "scanner-index.stdout").write_text(result.stdout)
+    (tmp_path / "scanner-index.stderr").write_text(result.stderr)
+    assert result.returncode == 0, result.stdout + result.stderr
+    reports = tmp_path / "audit-reports"
+    assert (reports / "runtime-scanner-setup.status").read_text().strip() == "0"
+    assert (reports / "runtime.status").read_text().strip() == "0"
+    assert (reports / "runtime-validation.status").read_text().strip() == "0"
 
 
 @pytest.mark.parametrize(
@@ -2224,6 +2270,7 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
     }
 
     def audit(expected):
+        env["BASE_SHA"] = _commit_audit_baseline(baseline.parent)
         hardware_core = tmp_path / ".hardware-core"
         if hardware_core.exists():
             shutil.rmtree(hardware_core)
@@ -2269,10 +2316,38 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
         f"Path({str(marker)!r}).write_text('unexpected backend execution')\n"
         "raise RuntimeError('baseline backend must not run')\n"
     )
+    subprocess.run(["git", "-C", str(baseline.parent), "add", "poisoned_backend.py"], check=True)
     audit(2)
     assert not marker.exists()
     diagnostic = (reports / f"{profile}-base-resolution.stderr").read_text()
     assert "requires static dependency metadata" in diagnostic
+
+
+def _commit_audit_baseline(baseline):
+    subprocess.run(["git", "init", "--quiet", "--initial-branch=main", str(baseline)], check=True)
+    inputs = [name for name in ("pyproject.toml", "uv.lock") if (baseline / name).is_file()]
+    subprocess.run(["git", "-C", str(baseline), "add", *inputs], check=True)
+    changed = subprocess.run(["git", "-C", str(baseline), "diff", "--cached", "--quiet"])
+    if changed.returncode:
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(baseline),
+                "-c",
+                "user.name=CI test",
+                "-c",
+                "user.email=ci@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "Create trusted dependency audit inputs",
+            ],
+            check=True,
+        )
+    return subprocess.check_output(
+        ["git", "-C", str(baseline), "rev-parse", "HEAD"], text=True
+    ).strip()
 
 
 @pytest.mark.parametrize("optional", [False, True])
@@ -2296,24 +2371,7 @@ def test_failed_comparison_input_keeps_the_independent_scan_and_blocks_compariso
     baseline.mkdir()
     for name in ("pyproject.toml", "uv.lock"):
         shutil.copy2(tmp_path / name, baseline / name)
-    subprocess.run(["git", "init", "--quiet", "--initial-branch=main", str(baseline)], check=True)
-    subprocess.run(["git", "-C", str(baseline), "add", "pyproject.toml", "uv.lock"], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(baseline),
-            "-c",
-            "user.name=CI test",
-            "-c",
-            "user.email=ci@example.invalid",
-            "commit",
-            "--quiet",
-            "-m",
-            "Create matching trusted audit baseline",
-        ],
-        check=True,
-    )
+    _commit_audit_baseline(baseline)
     subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
     subprocess.run(
         [
@@ -2697,6 +2755,7 @@ def test_optional_baseline_is_scanned_after_candidate_preparation_failure(
         f'dependencies=["numpy=={np.__version__}"]\n'
         "[project.optional-dependencies]\nall=[]\n"
     )
+    base_sha = _commit_audit_baseline(baseline)
     runtime = tmp_path / "runtime"
     subprocess.run(["uv", "venv", str(runtime), "--python", sys.executable], check=True)
     subprocess.run(
@@ -2715,7 +2774,7 @@ def test_optional_baseline_is_scanned_after_candidate_preparation_failure(
         **os.environ,
         "UV_PYTHON": sys.executable,
         "RELEASE_VERSION": "",
-        "BASE_SHA": "a" * 40,
+        "BASE_SHA": base_sha,
         "GITHUB_EVENT_NAME": "pull_request",
         "GITHUB_REF": "refs/pull/73/merge",
         "CANDIDATE_AVAILABLE": "true",
@@ -2766,3 +2825,250 @@ def test_optional_baseline_is_scanned_after_candidate_preparation_failure(
         text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("setting", ["file", "environment", "worktree"])
+def test_candidate_resolver_settings_cannot_change_the_trusted_optional_baseline(
+    tmp_path, bash_executable, pinned_dependency_audit, setting
+):
+    from scripts.ci import candidate
+
+    _copy_audit_inputs(None, tmp_path)
+    policy = tmp_path / ".audit-policy/scripts"
+    policy.mkdir(parents=True)
+    shutil.copy2(pinned_dependency_audit, policy / "dependency_audit.py")
+    baseline = tmp_path / ".audit-base"
+    baseline.mkdir()
+    (baseline / "pyproject.toml").write_text(
+        '[project]\nname="ml4t-models"\nversion="0.0.0"\n'
+        'dependencies=["Jinja2>=3.1.5,<3.2"]\n'
+        "[project.optional-dependencies]\nall=[]\n"
+    )
+    base_sha = _commit_audit_baseline(baseline)
+    runtime = tmp_path / "runtime"
+    subprocess.run(["uv", "venv", str(runtime), "--python", sys.executable], check=True)
+    subprocess.run(["uv", "pip", "install", "--python", str(runtime), "Jinja2==3.1.5"], check=True)
+    requirements = tmp_path / "audit-reports/runtime-all-requirements.txt"
+    candidate.freeze_requirements(requirements, str(runtime))
+    command = [
+        bash_executable,
+        "scripts/ci/dependency_audit.sh",
+        "--optional",
+        "runtime-all",
+        str(requirements),
+    ]
+    settings = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "RELEASE_VERSION": "",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "BASE_SHA": base_sha,
+    }
+    clean = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    assert clean.returncode == 1, clean.stdout + clean.stderr
+    if setting == "file":
+        (tmp_path / "uv.toml").write_text('[pip]\nresolution="lowest-direct"\n')
+    elif setting == "environment":
+        settings["UV_RESOLUTION"] = "lowest-direct"
+    else:
+        metadata = baseline / "pyproject.toml"
+        metadata.write_text(metadata.read_text().replace("Jinja2>=3.1.5,<3.2", "Jinja2==3.1.5"))
+    (tmp_path / "audit-reports/runtime-all-base-requirements.txt").unlink()
+    changed = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    (tmp_path / "resolver-setting.stdout").write_text(changed.stdout)
+    (tmp_path / "resolver-setting.stderr").write_text(changed.stderr)
+    assert changed.returncode == 1, "candidate settings changed the trusted baseline decision"
+    report = json.loads((tmp_path / "audit-reports/runtime-all-base.json").read_text())
+    jinja = next(item for item in report["dependencies"] if item["name"].lower() == "jinja2")
+    assert jinja["version"] != "3.1.5" and not jinja["vulns"]
+
+
+@pytest.mark.parametrize("cross_page", [False, True])
+def test_strict_docs_rejects_a_missing_site_anchor(documentation_job_inputs, cross_page):
+    source = documentation_job_inputs / "docs/user-guide/index.md"
+    target = (
+        documentation_job_inputs / "docs/getting-started/quickstart.md" if cross_page else source
+    )
+    target.write_text(target.read_text() + "\n## Qualified CI heading\n")
+    relative = "../getting-started/quickstart.md" if cross_page else ""
+    source.write_text(source.read_text() + f"\n[Local anchor]({relative}#missing-ci-heading)\n")
+    settings = {**os.environ, "PYTHONPATH": str(ROOT) + os.pathsep + str(ROOT / "src")}
+    command = [sys.executable, "-m", "mkdocs", "build", "--strict"]
+    rejected = subprocess.run(
+        command, cwd=documentation_job_inputs, env=settings, capture_output=True, text=True
+    )
+    assert rejected.returncode != 0, "strict site build accepted a missing Markdown anchor"
+    assert "missing-ci-heading" in rejected.stdout + rejected.stderr
+    source.write_text(source.read_text().replace("#missing-ci-heading", "#qualified-ci-heading"))
+    accepted = subprocess.run(
+        command, cwd=documentation_job_inputs, env=settings, capture_output=True, text=True
+    )
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+
+
+@pytest.mark.parametrize("missing", ["file", "anchor"])
+def test_docs_job_rejects_missing_nested_rst_link_targets(
+    documentation_job_inputs, bash_executable, missing
+):
+    path = documentation_job_inputs / "docs/getting-started/local-links.rst"
+    target = "missing-quickstart.md" if missing == "file" else "#missing-ci-heading"
+    corrected = "quickstart.md" if missing == "file" else "#qualified-ci-heading"
+    path.write_text(f"Qualified CI heading\n====================\n\n`Local target <{target}>`_\n")
+    rejected = _run_documentation_job(documentation_job_inputs, bash_executable, core_only=True)
+    assert rejected.returncode != 0, "prose CI accepted a missing nested RST link target"
+    assert target in rejected.stdout + rejected.stderr
+    path.write_text(path.read_text().replace(target, corrected))
+    accepted = _run_documentation_job(documentation_job_inputs, bash_executable, core_only=True)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+
+
+@pytest.mark.parametrize("mode", ["core", "integration"])
+def test_installed_api_failure_does_not_suppress_consumer_typing(candidate_dir, tmp_path, mode):
+    _copy_installed_inputs(candidate_dir, tmp_path)
+    marker = tmp_path / "consumer-typing-complete.txt"
+    producer = tmp_path / "scripts/ci/test_wheel.py"
+    producer.write_text(
+        producer.read_text().replace(
+            "    _check_consumer_types(test_python, consumer, root)",
+            "    _check_consumer_types(test_python, consumer, root)\n"
+            f"    if mode == {mode!r}:\n        Path({str(marker)!r}).write_text('complete')",
+            1,
+        )
+    )
+    test = (
+        tmp_path / "tests" / ("test_types.py" if mode == "core" else "test_integration_surfaces.py")
+    )
+    original = test.read_text()
+    test.write_text(
+        original + "\ndef test_installed_api_compatibility_probe():\n"
+        "    from ml4t.models import PCAConfig\n"
+        "    PCAConfig(unexpected_api_parameter=True)\n"
+    )
+    command = [
+        sys.executable,
+        "scripts/ci/test_wheel.py",
+        "candidate",
+        "--python-version",
+        sys.executable,
+        "--mode",
+        mode,
+        "--audit-dir",
+        "audit-reports",
+    ]
+    failed = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    (tmp_path / "api-failure.stdout").write_text(failed.stdout)
+    (tmp_path / "api-failure.stderr").write_text(failed.stderr)
+    assert failed.returncode != 0 and "unexpected_api_parameter" in failed.stdout + failed.stderr
+    assert marker.is_file(), "installed API failure suppressed independent consumer typing"
+    test.write_text(original)
+    passed = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+
+
+def test_trusted_contributor_baseline_does_not_join_candidate_workspace(
+    tmp_path, bash_executable, pinned_dependency_audit
+):
+    _copy_audit_inputs(None, tmp_path)
+    policy = tmp_path / ".audit-policy/scripts"
+    policy.mkdir(parents=True)
+    shutil.copy2(pinned_dependency_audit, policy / "dependency_audit.py")
+    baseline = tmp_path / ".audit-base"
+    baseline.mkdir()
+    metadata = (
+        '[project]\nname="ml4t-models"\nversion="0.0.0"\n'
+        'dependencies=["packaging==25.0"]\n'
+        "[project.optional-dependencies]\ndocs=[]\n"
+        "[dependency-groups]\ndev=[]\n"
+    )
+    (baseline / "pyproject.toml").write_text(metadata)
+    subprocess.run(
+        ["uv", "--no-config", "lock", "--project", str(baseline), "--python", sys.executable],
+        check=True,
+    )
+    base_sha = _commit_audit_baseline(baseline)
+    project = tmp_path / "pyproject.toml"
+    project.write_text(metadata + '\n[tool.uv.workspace]\nmembers=[".audit-base", "tmp.*"]\n')
+    runner = tmp_path.parent / (tmp_path.name + "-runner")
+    runner.mkdir()
+    settings = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "BASE_SHA": base_sha,
+        "GITHUB_EVENT_NAME": "pull_request",
+        "RUNNER_TEMP": str(runner),
+        "TMPDIR": str(tmp_path),
+        "RELEASE_VERSION": "",
+    }
+    command = [bash_executable, "scripts/ci/dependency_audit.sh"]
+    failed = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    (tmp_path / "workspace-baseline.stdout").write_text(failed.stdout)
+    (tmp_path / "workspace-baseline.stderr").write_text(failed.stderr)
+    assert failed.returncode == 2, "a failed candidate workspace must remain blocking"
+    reports = tmp_path / "audit-reports"
+    assert (reports / "base.status").read_text().strip() == "0", (
+        "candidate workspace captured the independently available trusted baseline"
+    )
+    assert (reports / "base-validation.status").read_text().strip() == "0"
+    project.write_text(metadata)
+    subprocess.run(
+        ["uv", "--no-config", "lock", "--project", str(tmp_path), "--python", sys.executable],
+        check=True,
+    )
+    passed = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+
+
+def test_trusted_contributor_lock_export_never_executes_the_baseline_backend(
+    tmp_path, bash_executable, pinned_dependency_audit
+):
+    _copy_audit_inputs(None, tmp_path)
+    policy = tmp_path / ".audit-policy/scripts"
+    policy.mkdir(parents=True)
+    shutil.copy2(pinned_dependency_audit, policy / "dependency_audit.py")
+    metadata = (
+        '[project]\nname="ml4t-models"\nversion="0.0.0"\n'
+        'dependencies=["packaging==25.0"]\n'
+        "[project.optional-dependencies]\ndocs=[]\n"
+        "[dependency-groups]\ndev=[]\n"
+    )
+    (tmp_path / "pyproject.toml").write_text(metadata)
+    subprocess.run(
+        ["uv", "--no-config", "lock", "--project", str(tmp_path), "--python", sys.executable],
+        check=True,
+    )
+    baseline = tmp_path / ".audit-base"
+    baseline.mkdir()
+    for name in ("pyproject.toml", "uv.lock"):
+        shutil.copy2(tmp_path / name, baseline / name)
+    project = baseline / "pyproject.toml"
+    project.write_text(
+        metadata.replace('version="0.0.0"', 'dynamic=["version"]')
+        + '\n[build-system]\nrequires=[]\nbuild-backend="poisoned_backend"\nbackend-path=["."]\n'
+    )
+    marker = tmp_path / "baseline-backend-executed"
+    (baseline / "poisoned_backend.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('executed')\n"
+        "raise RuntimeError('baseline export executed a build backend')\n"
+    )
+    _commit_audit_baseline(baseline)
+    subprocess.run(["git", "-C", str(baseline), "add", "poisoned_backend.py"], check=True)
+    base_sha = _commit_audit_baseline(baseline)
+    result = subprocess.run(
+        [bash_executable, "scripts/ci/dependency_audit.sh"],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "UV_PYTHON": sys.executable,
+            "BASE_SHA": base_sha,
+            "GITHUB_EVENT_NAME": "pull_request",
+            "RELEASE_VERSION": "",
+        },
+        capture_output=True,
+        text=True,
+    )
+    (tmp_path / "baseline-backend.stdout").write_text(result.stdout)
+    (tmp_path / "baseline-backend.stderr").write_text(result.stderr)
+    assert not marker.exists(), "exporting a trusted lock executed its build backend"
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "audit-reports/base-validation.status").read_text().strip() == "0"
