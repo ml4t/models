@@ -532,7 +532,7 @@ def test_documented_pipeline_composition_executes() -> None:
         exec(compile(source, str(path), "exec"), {"__name__": "__main__"})
 
 
-def test_documented_user_guides_execute(tmp_path, monkeypatch) -> None:
+def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
     cross_section = hardware_qualification._cross_section()
     portfolio = hardware_qualification._portfolio_batch()
     batches = [
@@ -549,7 +549,7 @@ def test_documented_user_guides_execute(tmp_path, monkeypatch) -> None:
         "prediction"
     ].asset_forecast
     monkeypatch.chdir(tmp_path)
-    for path in sorted((ROOT / "docs/user-guide").rglob("*.md")):
+    for path in [ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md"))]:
         namespace = {
             "__name__": "__main__",
             "batch": cross_section,
@@ -573,3 +573,58 @@ def test_documented_user_guides_execute(tmp_path, monkeypatch) -> None:
         }
         for source in readme_smoke.extract_python_blocks(path.read_text(encoding="utf-8")):
             exec(compile(source, str(path), "exec"), namespace)
+
+
+@pytest.mark.parametrize("document", ["README.md", "docs/getting-started/additional-example.md"])
+def test_docs_job_rejects_an_additional_example_with_a_broken_api_call(
+    documentation_job_inputs, bash_executable, document
+):
+    path = documentation_job_inputs / document
+    if document == "README.md":
+        original = path.read_text()
+        marker = "\n## Model Families"
+        assert marker in original
+        source = "from ml4t.models import PCAModel\npipeline.predcit(future)\n"
+        path.write_text(original.replace(marker, f"\n```python\n{source}```\n{marker}", 1))
+    else:
+        path.write_text(
+            "```python\nfrom ml4t.models import PCAConfig\nPCAConfig(n_factor=1)\n```\n"
+        )
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "AttributeError" in result.stdout or "TypeError" in result.stdout
+    path.write_text(
+        path.read_text().replace("predcit", "predict").replace("n_factor=", "n_factors=")
+    )
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("failure", ["interpreter", "index"])
+def test_audit_retains_real_scanner_setup_failure(tmp_path, bash_executable, failure):
+    environment = {**os.environ, "UV_PYTHON": sys.executable}
+    if failure == "interpreter":
+        environment["UV_PYTHON"] = str(tmp_path / "missing-interpreter")
+    else:
+        environment.update(
+            UV_DEFAULT_INDEX="http://127.0.0.1:1/simple",
+            UV_HTTP_RETRIES="0",
+            UV_HTTP_TIMEOUT="1",
+        )
+    result = subprocess.run(
+        [
+            bash_executable,
+            str(ROOT / "scripts/ci/dependency_audit.sh"),
+            "--strict",
+            "runtime",
+            "unused.txt",
+        ],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    reports = tmp_path / "audit-reports"
+    assert int((reports / "scanner-setup.status").read_text()) != 0
+    assert (reports / "scanner-setup.stderr").read_text()

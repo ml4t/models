@@ -42,7 +42,7 @@ def extract_quick_start(markdown: str) -> str:
     blocks = extract_python_blocks(section)
     if not blocks:
         raise ValueError("README Quick Start has no Python example")
-    return blocks[0]
+    return "\n\n".join(blocks)
 
 
 def run(readme: Path, expected_version: str) -> None:

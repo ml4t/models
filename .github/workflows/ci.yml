@@ -202,7 +202,7 @@ jobs:
           tests/test_examples.py::test_documented_quickstart_executes
           tests/test_release_workflow.py::test_documented_python_imports_resolve
           tests/test_release_workflow.py::test_documented_pipeline_composition_executes
-          tests/test_release_workflow.py::test_documented_user_guides_execute
+          tests/test_release_workflow.py::test_documented_markdown_examples_execute
 
   build-candidate:
     if: needs.policy.outputs.docs_only != 'true'
@@ -348,10 +348,23 @@ jobs:
           path: .ci-policy
           persist-credentials: false
 
+      - name: Select trusted contributor baseline
+        id: audit-base
+        if: inputs.release_version == '' && (github.event_name == 'pull_request' || github.event_name == 'push')
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != refs/heads/main && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+            BASE_SHA="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+          fi
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.release_version == '' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'))
+        if: steps.audit-base.outputs.sha != '' && steps.audit-base.outputs.sha != '0000000000000000000000000000000000000000'
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          ref: ${{ steps.audit-base.outputs.sha }}
           path: .audit-base
           persist-credentials: false
 
@@ -361,7 +374,7 @@ jobs:
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
           RELEASE_VERSION: ${{ inputs.release_version }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ steps.audit-base.outputs.sha }}
         run: bash scripts/ci/dependency_audit.sh
 
       - name: Retain native dependency audits
