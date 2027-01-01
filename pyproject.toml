@@ -168,7 +168,7 @@ python-version = "3.12"
 root = ["src"]
 
 [tool.ty.src]
-include = ["src"]
+include = ["src", "scripts/ci"]
 exclude = ["tests"]
 
 [tool.coverage.run]

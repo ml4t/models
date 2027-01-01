@@ -84,12 +84,6 @@ if [[ "${1:-}" == --build ]]; then
   exit "$status"
 fi
 
-if [[ -z "$RELEASE_VERSION" && ( "$GITHUB_EVENT_NAME" == pull_request || \
-      "$GITHUB_EVENT_NAME" == push && "${BASE_SHA:-}" != 0000000000000000000000000000000000000000 ) ]]; then
-  [[ "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
-  [[ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]
-fi
-
 resolve_contributor() {
   local profile=$1 project=$2
   uv sync --project "$project" --locked --dev --extra docs --no-install-project \
@@ -142,6 +136,11 @@ if [[ -n "$RELEASE_VERSION" || "$GITHUB_EVENT_NAME" != pull_request && "$GITHUB_
       "$GITHUB_EVENT_NAME" == push && "${BASE_SHA:-}" == 0000000000000000000000000000000000000000 ]]; then
   test "$candidate_status" = 0
 else
+  [[ "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && \
+     "${BASE_SHA:-}" != 0000000000000000000000000000000000000000 ]] || {
+    printf 'Missing or invalid trusted baseline SHA; comparison cannot proceed\n' >&2
+    exit 2
+  }
   resolve "$base_profile" .audit-base
   base_status=0
   scan "$base_profile" "audit-reports/$base_profile-requirements.txt" || base_status=$?

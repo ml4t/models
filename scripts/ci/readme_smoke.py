@@ -171,7 +171,7 @@ def execute(
             f"installed version {models.__version__!r} does not match {expected_version!r}"
         )
     np.random.seed(0)
-    namespace = {"__name__": "__main__"}
+    namespace: dict[str, object] = {"__name__": "__main__"}
     execute_blocks(blocks, namespace, filename=filename)
 
 

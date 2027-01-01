@@ -1232,7 +1232,8 @@ def test_runtime_resolution_failure_retains_its_profile_diagnostics(
 
 
 def _copy_audit_inputs(candidate_dir, directory):
-    shutil.copytree(candidate_dir, directory / "candidate")
+    if candidate_dir is not None:
+        shutil.copytree(candidate_dir, directory / "candidate")
     (directory / "audit-reports").mkdir()
     scripts = directory / "scripts/ci"
     scripts.mkdir(parents=True)
@@ -1479,11 +1480,7 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
 
     profile = "runtime-integration" if job_name == "python-prerelease" else "runtime-all"
     interpreter = subprocess.check_output(["uv", "python", "find", "3.12"], text=True).strip()
-    scripts = tmp_path / "scripts/ci"
-    scripts.mkdir(parents=True)
-    shutil.copy2(ROOT / "scripts/ci/dependency_audit.sh", scripts / "dependency_audit.sh")
-    shutil.copy2(ROOT / "scripts/ci/candidate.py", scripts / "candidate.py")
-    shutil.copytree(candidate_dir, tmp_path / "candidate")
+    _copy_audit_inputs(candidate_dir, tmp_path)
     policy = tmp_path / ".audit-policy/scripts"
     policy.mkdir(parents=True)
     shutil.copy2(pinned_dependency_audit, policy / "dependency_audit.py")
@@ -1582,3 +1579,132 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
     assert not marker.exists()
     diagnostic = (reports / f"{profile}-base-resolution.stderr").read_text()
     assert "requires static dependency metadata" in diagnostic
+
+
+@pytest.mark.parametrize("optional", [False, True])
+def test_failed_baseline_lookup_retains_candidate_scan_and_blocks_comparison(
+    tmp_path, bash_executable, pinned_dependency_audit, optional
+):
+    from scripts.ci import candidate
+
+    _copy_audit_inputs(None, tmp_path)
+    metadata = (
+        '[project]\nname="ml4t-models"\nversion="0.0.0"\n'
+        f'dependencies=["numpy=={np.__version__}"]\n'
+        '[project.optional-dependencies]\ndocs=[]\nall=["Jinja2==3.1.6"]\n'
+        "[dependency-groups]\ndev=[]\n"
+    )
+    (tmp_path / "pyproject.toml").write_text(metadata)
+    subprocess.run(
+        ["uv", "lock", "--project", str(tmp_path), "--python", sys.executable], check=True
+    )
+    baseline = tmp_path / ".audit-base"
+    baseline.mkdir()
+    for name in ("pyproject.toml", "uv.lock"):
+        shutil.copy2(tmp_path / name, baseline / name)
+    subprocess.run(["git", "init", "--quiet", "--initial-branch=main", str(baseline)], check=True)
+    subprocess.run(["git", "-C", str(baseline), "add", "pyproject.toml", "uv.lock"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(baseline),
+            "-c",
+            "user.name=CI test",
+            "-c",
+            "user.email=ci@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "Create matching trusted audit baseline",
+        ],
+        check=True,
+    )
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path),
+            "remote",
+            "add",
+            "origin",
+            "http://127.0.0.1:1/unavailable.git",
+        ],
+        check=True,
+    )
+    policy = tmp_path / ".audit-policy/scripts"
+    policy.mkdir(parents=True)
+    shutil.copy2(pinned_dependency_audit, policy / "dependency_audit.py")
+    reports = tmp_path / "audit-reports"
+    script = str(tmp_path / "scripts/ci/dependency_audit.sh")
+    command = [bash_executable, script]
+    profile = "runtime-all-candidate" if optional else "candidate"
+    if optional:
+        environment = tmp_path / "runtime"
+        subprocess.run(["uv", "venv", str(environment), "--python", sys.executable], check=True)
+        subprocess.run(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                str(environment),
+                f"numpy=={np.__version__}",
+                "Jinja2==3.1.6",
+            ],
+            check=True,
+        )
+        requirements = reports / "runtime-all-requirements.txt"
+        candidate.freeze_requirements(requirements, str(environment))
+        command += ["--optional", "runtime-all", str(requirements)]
+    output = tmp_path / "base-output.txt"
+    output.write_text("")
+    env = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "RELEASE_VERSION": "",
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/develop",
+        "BASE_SHA": "a" * 40,
+        "GITHUB_OUTPUT": str(output),
+    }
+    selection = subprocess.run(
+        [bash_executable, script, "--base"], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+    assert selection.returncode != 0 and not output.read_text()
+    (reports / "failed-base-selection.stderr").write_text(selection.stderr)
+    (reports / "failed-base-selection.status").write_text(str(selection.returncode))
+    env["BASE_SHA"] = ""
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+    for suffix, value in (
+        ("stdout", result.stdout),
+        ("stderr", result.stderr),
+        ("status", str(result.returncode)),
+    ):
+        (reports / f"unavailable-baseline-{profile}.{suffix}").write_text(value)
+    assert result.returncode != 0, (
+        "a missing baseline must not turn comparison into an allowed scan"
+    )
+    report_path = reports / f"{profile}.json"
+    assert report_path.is_file(), (
+        "baseline failure suppressed the independently available candidate"
+    )
+    report = json.loads(report_path.read_text())
+    assert report["dependencies"]
+    assert (reports / f"{profile}.status").read_text().strip() == "0"
+    assert result.returncode == 2, result.stdout + result.stderr
+    shutil.copy2(report_path, reports / f"{profile}-before-valid-base.json")
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "remote", "set-url", "origin", str(baseline)], check=True
+    )
+    env["BASE_SHA"] = "a" * 40
+    selection = subprocess.run(
+        [bash_executable, script, "--base"], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+    assert selection.returncode == 0, selection.stdout + selection.stderr
+    env["BASE_SHA"] = output.read_text().strip().removeprefix("sha=")
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    decision = "runtime-all-decision.jsonl" if optional else "decision.jsonl"
+    assert (reports / decision).is_file()
