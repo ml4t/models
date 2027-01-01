@@ -1875,6 +1875,67 @@ def _break_contributor_environment(directory):
     return settings
 
 
+def test_metadata_inventory_failure_cannot_suppress_an_installed_checker(
+    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
+):
+    _copy_audit_inputs(candidate_dir, tmp_path)
+    producer = tmp_path / "scripts/ci/candidate.py"
+    original = producer.read_text()
+    producer.write_text(
+        original.replace(
+            '"freeze",',
+            '"freeze", *(["--invalid-inventory-option"] if '
+            'destination.name == "build-checks-requirements.txt" else []),',
+            1,
+        )
+    )
+    jobs = _workflow("ci.yml")["jobs"]
+    settings = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "ML4T_DEPENDENCY_AUDIT_SCRIPT": str(pinned_dependency_audit),
+    }
+
+    def execute(job, name, expected, label):
+        step = next(step for step in jobs[job]["steps"] if step.get("name") == name)
+        command = step["run"].replace(
+            "${{ steps.setup-python.outputs.python-path }}", sys.executable
+        )
+        result = subprocess.run(
+            [bash_executable, "-e", "-c", command],
+            cwd=tmp_path,
+            env=settings,
+            capture_output=True,
+            text=True,
+        )
+        (tmp_path / f"{label}.stdout").write_text(result.stdout)
+        (tmp_path / f"{label}.stderr").write_text(result.stderr)
+        assert result.returncode == expected, result.stdout + result.stderr
+
+    execute("build-candidate", "Install build checks", 0, "checker-install")
+    execute("build-candidate", "Export metadata checker inventory", 2, "checker-inventory-failure")
+    execute("build-candidate", "Verify package metadata", 0, "available-metadata-check")
+    _stage_canonical_build_inputs(tmp_path)
+    execute(
+        "dependency-audit",
+        "Audit metadata checker dependencies strictly",
+        2,
+        "strict-missing-inventory",
+    )
+    assert (tmp_path / "audit-reports/build-checks-resolution.status").read_text().strip() != "0"
+    producer.write_text(original)
+    execute("build-candidate", "Export metadata checker inventory", 0, "checker-inventory-restored")
+    _stage_canonical_build_inputs(tmp_path)
+    execute(
+        "dependency-audit",
+        "Audit metadata checker dependencies strictly",
+        0,
+        "strict-complete-inventory",
+    )
+    report = json.loads((tmp_path / "audit-reports/build-checks.json").read_text())
+    assert any(item["name"] == "twine" for item in report["dependencies"])
+
+
 def test_canonical_audits_survive_a_broken_contributor_dependency(
     candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
 ):
@@ -1885,7 +1946,12 @@ def test_canonical_audits_survive_a_broken_contributor_dependency(
     jobs = _workflow("ci.yml")["jobs"]
     commands = [
         next(step["run"] for step in jobs["build-candidate"]["steps"] if step.get("name") == name)
-        for name in ("Install build checks", "Build candidate", "Verify package metadata")
+        for name in (
+            "Install build checks",
+            "Export metadata checker inventory",
+            "Build candidate",
+            "Verify package metadata",
+        )
     ]
     for index, command in enumerate(commands):
         command = command.replace("${{ steps.setup-python.outputs.python-path }}", interpreter)
@@ -3111,7 +3177,20 @@ def test_strict_docs_rejects_a_missing_site_anchor(documentation_job_inputs, cro
     assert accepted.returncode == 0, accepted.stdout + accepted.stderr
 
 
-@pytest.mark.parametrize("target", ["anchor", "cross-page", "route", "absolute-route"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        "anchor",
+        "cross-page",
+        "route",
+        "absolute-route",
+        "img-srcset",
+        "source-srcset",
+        "data-srcset",
+        "plain-srcset",
+        "preload-srcset",
+    ],
+)
 def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
     documentation_job_inputs, bash_executable, target
 ):
@@ -3134,6 +3213,25 @@ def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
             "https://www.ml4trading.io/docs/models/getting-started/quickstart/",
         ),
     }
+    if "srcset" in target:
+        images = directory / "docs/images"
+        images.mkdir(exist_ok=True)
+        (images / "qualified-ci-responsive.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>'
+        )
+        fallback = "../images/qualified-ci-responsive.svg"
+        missing = "../images/missing-ci-responsive.svg"
+        responsive = {
+            "img-srcset": f'<img src="{fallback}" srcset="{fallback} 1x, {missing} 2x">',
+            "source-srcset": f'<picture><source srcset="{fallback} 400w, {missing} 800w"><img src="{fallback}"></picture>',
+            "data-srcset": f'<img src="{fallback}" srcset="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E 1x, {missing} 2x">',
+            "plain-srcset": f'<img src="{fallback}" srcset="{fallback}, {missing}">',
+            "preload-srcset": f'<link rel="preload" as="image" href="{fallback}" imagesrcset="{fallback} 1x, {missing} 2x">',
+        }[target]
+        links[target] = (
+            responsive,
+            responsive.replace("missing-ci-responsive.svg", "qualified-ci-responsive.svg"),
+        )
     broken, corrected = links[target]
     original = source.read_text()
     step = next(
@@ -3148,7 +3246,8 @@ def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
         "UV_NO_SYNC": "1",
     }
     for link, expected in ((broken, False), (corrected, True)):
-        source.write_text(original + f'\n<a href="{link}">Local HTML link</a>\n')
+        markup = link if "srcset" in target else f'<a href="{link}">Local HTML link</a>'
+        source.write_text(original + "\n" + markup + "\n")
         built = subprocess.run(
             [sys.executable, "-m", "mkdocs", "build", "--strict"],
             cwd=directory,

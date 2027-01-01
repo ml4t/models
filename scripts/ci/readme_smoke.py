@@ -32,6 +32,35 @@ def _configuration(config_file: Path) -> MkDocsConfig:
     return config
 
 
+def _srcset_urls(value: str) -> list[str]:
+    whitespace = " \t\n\r\f"
+    urls = []
+    position = 0
+    while position < len(value):
+        while position < len(value) and value[position] in whitespace + ",":
+            position += 1
+        start = position
+        while position < len(value) and value[position] not in whitespace:
+            position += 1
+        url = value[start:position]
+        if not url:
+            break
+        urls.append(url.rstrip(","))
+        if url.endswith(","):
+            continue
+        in_parentheses = False
+        while position < len(value):
+            character = value[position]
+            position += 1
+            if character == "(":
+                in_parentheses = True
+            elif character == ")":
+                in_parentheses = False
+            elif character == "," and not in_parentheses:
+                break
+    return urls
+
+
 class _PythonBlocks(HTMLParser):
     def __init__(self, section: str | None = None) -> None:
         super().__init__()
@@ -62,6 +91,11 @@ class _PythonBlocks(HTMLParser):
         )
         if link := values.get(attribute):
             self.links.append(link)
+        responsive = (
+            "srcset" if tag in {"img", "source"} else "imagesrcset" if tag == "link" else ""
+        )
+        if candidates := values.get(responsive):
+            self.links.extend(_srcset_urls(candidates))
         classes = (values.get("class") or "").casefold().split()
         if tag == "h2" and self.section is not None:
             self.heading = []

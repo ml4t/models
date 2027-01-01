@@ -292,12 +292,18 @@ jobs:
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: |
-          bash scripts/ci/dependency_audit.sh --resolve build-checks bash -e -c '
+          bash scripts/ci/dependency_audit.sh --resolve build-checks-install bash -e -c '
             uv venv .candidate-tools --python "$UV_PYTHON"
             uv pip install --python .candidate-tools "twine>=6.0.0"
-            "$UV_PYTHON" scripts/ci/candidate.py inventory candidate/build-checks-requirements.txt \
-              --python .candidate-tools
           '
+
+      - name: Export metadata checker inventory
+        id: build-checks-inventory
+        if: ${{ !cancelled() && steps.build-checks.outcome == 'success' }}
+        run: >-
+          bash scripts/ci/dependency_audit.sh --resolve build-checks
+          "${{ steps.setup-python.outputs.python-path }}" scripts/ci/candidate.py inventory
+          candidate/build-checks-requirements.txt --python .candidate-tools
 
       - name: Build candidate
         id: canonical-build
@@ -316,7 +322,7 @@ jobs:
           path: |
             candidate/build*-requirements.*
             audit-reports/canonical-build-resolution.*
-            audit-reports/build-checks-resolution.*
+            audit-reports/build-checks*-resolution.*
           if-no-files-found: error
 
       - name: Record candidate identity
