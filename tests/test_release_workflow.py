@@ -693,6 +693,7 @@ def documentation_job_inputs(tmp_path):
         *(path.name for path in ROOT.glob("*.rst")),
         "mkdocs.yml",
         "pyproject.toml",
+        "LICENSE",
         "scripts/ci/readme_smoke.py",
         "tests/test_release_workflow.py",
         "tests/test_examples.py",
@@ -712,6 +713,9 @@ def _run_documentation_job(directory, bash_executable, *, core_only=False):
     )
     if core_only:
         command = command.split("uv run pytest", 1)[0]
+    command += "\n" + "\n".join(
+        step["run"] for step in job["steps"] if step.get("name") == "Check root documentation links"
+    )
     return subprocess.run(
         [bash_executable, "-e", "-c", command],
         cwd=directory,
@@ -762,6 +766,86 @@ def test_docs_job_rejects_a_broken_executable_example(
     path.write_text(original)
     result = _run_documentation_job(tmp_path, bash_executable)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("event", ["pull_request", "push"])
+def test_baseline_event_identity_cannot_be_overridden_by_checkout(tmp_path, bash_executable, event):
+    checkout_snapshot = tmp_path / "audit-baseline/trusted-base.sha"
+    checkout_snapshot.parent.mkdir()
+    checkout_snapshot.write_text("f" * 40 + "\n")
+    runner = tmp_path.parent / (tmp_path.name + "-runner")
+    snapshot = runner / "ml4t-audit-baseline/trusted-base.sha"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text("e" * 40 + "\n")
+    output = tmp_path / "github-output"
+    result = subprocess.run(
+        [bash_executable, str(ROOT / "scripts/ci/dependency_audit.sh"), "--base"],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "BASE_SHA": "a" * 40,
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_REF": "refs/heads/main" if event == "push" else "refs/pull/73/merge",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_OUTPUT": str(output),
+            "RUNNER_TEMP": str(runner),
+            "RESTORED_BASELINE": "false",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output.read_text().strip() == "sha=" + "a" * 40, (
+        "candidate-controlled or un-restored snapshot replaced the event's trusted base"
+    )
+    assert snapshot.read_text().strip() == "a" * 40
+
+
+def test_develop_rerun_requires_successfully_restored_external_snapshot(tmp_path, bash_executable):
+    candidate = tmp_path / "audit-baseline/trusted-base.sha"
+    candidate.parent.mkdir()
+    candidate.write_text("f" * 40 + "\n")
+    snapshot = tmp_path.parent / (tmp_path.name + "-runner/ml4t-audit-baseline/trusted-base.sha")
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text("b" * 40 + "\n")
+    settings = {
+        **os.environ,
+        "BASE_SHA": "a" * 40,
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/develop",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_OUTPUT": str(tmp_path / "github-output"),
+        "RUNNER_TEMP": str(snapshot.parent.parent),
+        "RESTORED_BASELINE": "false",
+    }
+    command = [bash_executable, str(ROOT / "scripts/ci/dependency_audit.sh"), "--base"]
+    rejected = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    assert rejected.returncode == 2, "a rerun consumed a snapshot without a successful restore"
+    settings["RESTORED_BASELINE"] = "true"
+    accepted = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    assert (tmp_path / "github-output").read_text().strip() == "sha=" + "b" * 40
+
+
+@pytest.mark.parametrize(
+    "document", ["README.md", "README.rst", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md"]
+)
+def test_docs_job_rejects_broken_root_local_links(
+    documentation_job_inputs, bash_executable, document
+):
+    path = documentation_job_inputs / document
+    original = path.read_text() if path.exists() else ""
+    if path.suffix == ".rst":
+        broken = "\n`Quickstart <docs/getting-started/missing-quickstart.md>`_\n"
+    else:
+        broken = "\n[Quickstart][quickstart]\n\n[quickstart]: docs/getting-started/missing-quickstart.md\n"
+    path.write_text(original + broken)
+    rejected = _run_documentation_job(documentation_job_inputs, bash_executable, core_only=True)
+    assert rejected.returncode != 0, "the actual docs job accepted a broken root local link"
+    assert "missing-quickstart.md" in rejected.stdout + rejected.stderr
+    path.write_text((original + broken).replace("missing-quickstart.md", "quickstart.md"))
+    accepted = _run_documentation_job(documentation_job_inputs, bash_executable, core_only=True)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
 
 
 def test_docs_job_checks_a_rendered_fence_after_an_unclosed_quoted_fence(
@@ -2278,6 +2362,9 @@ def test_failed_comparison_input_keeps_the_independent_scan_and_blocks_compariso
         "GITHUB_REF": "refs/heads/develop",
         "BASE_SHA": "a" * 40,
         "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path / "runner"),
+        "GITHUB_RUN_ATTEMPT": "1",
+        "RESTORED_BASELINE": "false",
     }
     selection = subprocess.run(
         [bash_executable, script, "--base"], cwd=tmp_path, env=env, capture_output=True, text=True
@@ -2445,6 +2532,9 @@ def test_develop_audit_baseline_stays_pinned_when_main_advances(tmp_path, bash_e
         "GITHUB_REF": "refs/heads/develop",
         "BASE_SHA": "a" * 40,
         "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path / "runner-first"),
+        "GITHUB_RUN_ATTEMPT": "1",
+        "RESTORED_BASELINE": "false",
     }
 
     def select():
@@ -2461,15 +2551,19 @@ def test_develop_audit_baseline_stays_pinned_when_main_advances(tmp_path, bash_e
     assert select() == first
     second = commit("numpy==2.5.5")
     assert second != first
+    settings.update(GITHUB_RUN_ATTEMPT="2", RESTORED_BASELINE="true")
     assert select() == first, "a later job or attempt selected a different live main baseline"
-    retained = working / "audit-baseline/trusted-base.sha"
+    retained = Path(settings["RUNNER_TEMP"]) / "ml4t-audit-baseline/trusted-base.sha"
     assert retained.read_text().strip() == first
     restored = tmp_path / "restored-attempt"
     subprocess.run(["git", "clone", "--quiet", str(remote), str(restored)], check=True)
-    restored_snapshot = restored / "audit-baseline/trusted-base.sha"
-    restored_snapshot.parent.mkdir()
+    restored_snapshot = tmp_path / "runner-restored/ml4t-audit-baseline/trusted-base.sha"
+    restored_snapshot.parent.mkdir(parents=True)
     shutil.copy2(retained, restored_snapshot)
     working, retained = restored, restored_snapshot
+    settings["RUNNER_TEMP"] = str(restored_snapshot.parent.parent)
+    output = restored / "github-output"
+    settings["GITHUB_OUTPUT"] = str(output)
     assert select() == first, "a new attempt changed the restored baseline snapshot"
     assert (working / "audit-reports/trusted-base.sha").read_text().strip() == first
     subprocess.run(

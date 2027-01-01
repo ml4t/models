@@ -2,17 +2,23 @@
 set -euo pipefail
 
 if [[ "${1:-}" == --base ]]; then
-  snapshot=audit-baseline/trusted-base.sha
-  if [[ -f "$snapshot" ]]; then
-    BASE_SHA="$(cat "$snapshot")"
-  elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != refs/heads/main && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
-    BASE_SHA="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+  snapshot="${RUNNER_TEMP:?}/ml4t-audit-baseline/trusted-base.sha"
+  if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/develop && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+    if [[ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]]; then
+      [[ "${RESTORED_BASELINE:-false}" == true ]] || {
+        printf 'Develop rerun requires a successfully restored baseline snapshot\n' >&2
+        exit 2
+      }
+      BASE_SHA="$(cat "$snapshot")" || exit 2
+    else
+      BASE_SHA="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+    fi
   fi
   [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
     printf 'Invalid trusted base SHA: expected a full lowercase commit SHA\n' >&2
     exit 2
   }
-  mkdir -p audit-reports audit-baseline
+  mkdir -p audit-reports "$(dirname "$snapshot")"
   printf '%s\n' "$BASE_SHA" > "$snapshot"
   printf '%s\n' "$BASE_SHA" > audit-reports/trusted-base.sha
   printf 'sha=%s\n' "$BASE_SHA" >> "$GITHUB_OUTPUT"

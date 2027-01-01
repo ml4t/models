@@ -9,6 +9,7 @@ from functools import cache
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import unquote, urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -43,9 +44,16 @@ class _PythonBlocks(HTMLParser):
         self.found_section = False
         self.heading: list[str] | None = None
         self.permalink = False
+        self.links: list[str] = []
+        self.ids: set[str] = set()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        classes = (dict(attrs).get("class") or "").casefold().split()
+        values = dict(attrs)
+        if identifier := values.get("id"):
+            self.ids.add(identifier)
+        if link := values.get("src" if tag == "img" else "href" if tag == "a" else ""):
+            self.links.append(link)
+        classes = (values.get("class") or "").casefold().split()
         if tag == "h2" and self.section is not None:
             self.heading = []
             self.active = False
@@ -101,6 +109,66 @@ def extract_python_blocks(source: str, *, config_file: Path = CONFIG) -> list[tu
     return _blocks(source, config_file).blocks
 
 
+def _rst_tree(path: Path):
+    from docutils.core import publish_doctree
+
+    return publish_doctree(
+        path.read_text(encoding="utf-8"),
+        source_path=str(path),
+        settings_overrides={
+            "file_insertion_enabled": False,
+            "raw_enabled": False,
+            "halt_level": 2,
+        },
+    )
+
+
+def _document_links(path: Path, config_file: Path) -> tuple[list[str], set[str]]:
+    if path.suffix == ".rst":
+        from docutils import nodes
+
+        links = []
+        identifiers = set()
+        for node in _rst_tree(path).findall(nodes.Element):
+            identifiers.update(node.get("ids", []))
+            if isinstance(node, nodes.reference):
+                if link := node.get("refuri"):
+                    links.append(link)
+                elif identifier := node.get("refid"):
+                    links.append("#" + identifier)
+            elif isinstance(node, nodes.image):
+                links.append(node["uri"])
+        return links, identifiers
+    parser = _blocks(path.read_text(encoding="utf-8"), config_file)
+    return parser.links, parser.ids
+
+
+def check_root_links(root: Path) -> None:
+    root = root.resolve()
+    documents = [
+        root / name
+        for name in ("README.md", "README.rst", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md")
+        if (root / name).is_file()
+    ]
+    if not documents:
+        raise ValueError(f"No root documentation in {root}")
+    config = root / "mkdocs.yml"
+    rendered = {path: _document_links(path, config) for path in documents}
+    for path in documents:
+        for link in rendered[path][0]:
+            url = urlsplit(link)
+            if url.scheme or url.netloc:
+                continue
+            target = (path.parent / unquote(url.path)).resolve() if url.path else path
+            if not target.is_relative_to(root) or not target.exists():
+                raise ValueError(f"{path.name}: local link has no target: {link}")
+            if url.fragment and target.suffix in {".md", ".rst"}:
+                if target not in rendered:
+                    rendered[target] = _document_links(target, config)
+                if unquote(url.fragment) not in rendered[target][1]:
+                    raise ValueError(f"{path.name}: local link has no anchor: {link}")
+
+
 def execute_blocks(
     blocks: list[tuple[str, bool]], namespace: dict[str, object], *, filename: str
 ) -> None:
@@ -138,24 +206,16 @@ def execute_blocks(
 def execute_document(
     path: Path, namespace: dict[str, object], *, config_file: Path = CONFIG
 ) -> None:
-    source = path.read_text(encoding="utf-8")
     if path.suffix != ".rst":
         execute_blocks(
-            extract_python_blocks(source, config_file=config_file), namespace, filename=str(path)
+            extract_python_blocks(path.read_text(encoding="utf-8"), config_file=config_file),
+            namespace,
+            filename=str(path),
         )
         return
     from docutils import nodes
-    from docutils.core import publish_doctree
 
-    tree = publish_doctree(
-        source,
-        source_path=str(path),
-        settings_overrides={
-            "file_insertion_enabled": False,
-            "raw_enabled": False,
-            "halt_level": 2,
-        },
-    )
+    tree = _rst_tree(path)
     blocks = []
     for node in tree.findall(
         lambda item: isinstance(item, (nodes.literal_block, nodes.doctest_block))
@@ -231,10 +291,13 @@ def main() -> None:
     parser.add_argument("--readme", type=Path, default=Path(__file__).parents[2] / "README.md")
     parser.add_argument("--quickstart", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-links", action="store_true")
     mode.add_argument("--write-blocks", type=Path)
     mode.add_argument("--blocks", type=Path)
     args = parser.parse_args()
-    if args.write_blocks:
+    if args.check_links:
+        check_root_links(args.readme.parent)
+    elif args.write_blocks:
         from importlib.metadata import version
 
         blocks = extract_quick_start(
