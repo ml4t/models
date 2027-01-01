@@ -445,7 +445,7 @@ jobs:
           name: release-candidate
           path: candidate
 
-      - name: Audit default runtime and build dependencies strictly
+      - name: Audit default runtime dependencies strictly
         if: ${{ !cancelled() }}
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
@@ -457,15 +457,16 @@ jobs:
             python scripts/ci/candidate.py inventory audit-reports/runtime-requirements.txt \
               --python .audit-runtime --exclude-project
           '
+          bash scripts/ci/dependency_audit.sh --strict runtime audit-reports/runtime-requirements.txt
+
+      - name: Audit canonical build dependencies strictly
+        if: ${{ !cancelled() }}
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          mkdir -p audit-reports
           cp candidate/build-requirements.txt audit-reports/build-requirements.txt
-          status=0
-          for profile in runtime build; do
-            result=0
-            bash scripts/ci/dependency_audit.sh --strict "$profile" \
-              "audit-reports/${profile}-requirements.txt" || result=$?
-            if [[ "$result" != 0 ]]; then status=1; fi
-          done
-          exit "$status"
+          bash scripts/ci/dependency_audit.sh --strict build audit-reports/build-requirements.txt
 
       - name: Audit supported minimum dependencies
         if: ${{ !cancelled() }}
@@ -525,19 +526,27 @@ jobs:
           python scripts/ci/candidate.py verify candidate
           --expected-commit "${{ github.sha }}"
 
-      - name: Test installed core candidate
+      - name: Test installed core and integration candidate
         shell: bash
         run: >-
-          bash scripts/ci/dependency_audit.sh --resolve installed-core
+          bash scripts/ci/dependency_audit.sh --resolve installed-integration
           python scripts/ci/test_wheel.py candidate
           --python-version "${{ steps.setup-python.outputs.python-path }}"
-          --mode core --audit-dir audit-reports
+          --mode integration --audit-dir audit-reports
 
-      - name: Audit prerelease runtime strictly
+      - name: Audit prerelease core runtime strictly
+        if: ${{ !cancelled() }}
         shell: bash
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: bash scripts/ci/dependency_audit.sh --strict runtime-core audit-reports/runtime-core-requirements.txt
+
+      - name: Audit prerelease integration runtime strictly
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: bash scripts/ci/dependency_audit.sh --strict runtime-integration audit-reports/runtime-integration-requirements.txt
 
       - name: Retain prerelease runtime audit
         if: always()

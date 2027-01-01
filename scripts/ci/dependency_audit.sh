@@ -64,12 +64,25 @@ resolve_contributor() {
   uv pip freeze --python "$project/.venv" --exclude ml4t-models > "audit-reports/$profile-requirements.txt"
 }
 
+resolve_runtime_all() {
+  local project=$1 profile=$2
+  python - "$project/pyproject.toml" <<'PYTHON' || return "$?"
+import sys, tomllib
+from pathlib import Path
+
+project = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["project"]
+if {"dependencies", "optional-dependencies"}.intersection(project.get("dynamic", [])):
+    raise ValueError("Trusted-base dependency auditing requires static dependency metadata")
+PYTHON
+  uv pip compile "$project/pyproject.toml" --extra all \
+    --python "$UV_PYTHON" --no-annotate --no-header \
+    --output-file "audit-reports/$profile-requirements.txt"
+}
+
 resolve() {
   local profile=$1 project=$2
   if [[ "$profile" == runtime-all-base ]]; then
-    record_resolution "$profile" uv pip compile "$project/pyproject.toml" --extra all \
-      --no-build --python "$UV_PYTHON" --no-annotate --no-header \
-      --output-file "audit-reports/$profile-requirements.txt"
+    record_resolution "$profile" resolve_runtime_all "$project" "$profile"
   else
     record_resolution "$profile" resolve_contributor "$profile" "$project"
   fi

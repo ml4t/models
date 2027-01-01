@@ -426,36 +426,38 @@ def test_ci_partition_requires_cuda_for_code_on_main_and_releases(
 
 
 @pytest.mark.parametrize("job_name", ["build-candidate", "stable-platform"])
+@pytest.mark.parametrize("hook_declared", [False, True])
 def test_candidate_build_inventory_includes_a_new_backend_requirement(
-    tmp_path, bash_executable, job_name
+    tmp_path, bash_executable, job_name, hook_declared
 ):
     native = job_name == "stable-platform"
     requirement = (
-        "typing-extensions>=4.12; sys_platform == 'win32'" if native else "typing-extensions>=4.12"
+        "typing-extensions>=4.12; sys_platform == 'win32'"
+        if native and not hook_declared
+        else "typing-extensions>=4.12"
     )
+    declared = '["hatchling"]' if hook_declared else f'["hatchling", "{requirement}"]'
     (tmp_path / "pyproject.toml").write_text(
-        f'[build-system]\nrequires = ["hatchling", "{requirement}"]\n'
+        f"[build-system]\nrequires = {declared}\n"
         'build-backend = "hatchling.build"\n'
         '[project]\nname = "ci-build-probe"\nversion = "0.0.1"\n'
         '[tool.hatch.build.targets.wheel]\npackages = ["src/probe"]\n'
         "[tool.hatch.build.targets.sdist]\n"
         'include = ["src", "hatch_build.py", "pyproject.toml"]\n'
         '[tool.hatch.build.hooks.custom]\npath = "hatch_build.py"\n'
+        + (f'dependencies = ["{requirement}"]\n' if hook_declared else "")
     )
     package = tmp_path / "src" / "probe"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("")
     (tmp_path / "hatch_build.py").write_text(
         "from hatchling.builders.hooks.plugin.interface import BuildHookInterface\n"
-        "import sys\n"
-        f"if {native!r} is False or sys.platform == 'win32':\n"
-        "    from typing_extensions import override\n"
-        "else:\n"
-        "    override = lambda method: method\n"
         "class CustomBuildHook(BuildHookInterface):\n"
-        "    @override\n"
         "    def initialize(self, version, build_data):\n"
-        "        pass\n"
+        "        import sys\n"
+        f"        if {native and not hook_declared!r} is False or sys.platform == 'win32':\n"
+        "            from typing_extensions import override\n"
+        "            assert callable(override)\n"
     )
     scripts = tmp_path / "scripts" / "ci"
     scripts.mkdir(parents=True)
@@ -474,7 +476,7 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(
     directory = tmp_path / ("rebuilt" if native else "candidate")
     inventory = (directory / "build-requirements.txt").read_text()
     has_extra = "typing_extensions==" in inventory or "typing-extensions==" in inventory
-    assert has_extra == (not native or sys.platform == "win32")
+    assert has_extra == (hook_declared or not native or sys.platform == "win32")
     assert "hatchling==" in inventory
     assert len(list((directory / "dist").glob("*.whl"))) == 1
 
@@ -941,13 +943,16 @@ def _copy_audit_inputs(candidate_dir, directory):
 
 def _run_runtime_audit(directory, bash_executable, profile, environment):
     names = {
-        "runtime": "Audit default runtime and build dependencies strictly",
-        "minimum": "Audit supported minimum dependencies",
+        "runtime": {
+            "Audit default runtime and build dependencies strictly",
+            "Audit default runtime dependencies strictly",
+        },
+        "minimum": {"Audit supported minimum dependencies"},
     }
     command = next(
         step["run"]
         for step in _workflow("ci.yml")["jobs"]["dependency-audit"]["steps"]
-        if step.get("name") == names[profile]
+        if step.get("name") in names[profile]
     )
     command = command.replace(
         "${{ steps.setup-python.outputs.python-path }}", environment["UV_PYTHON"]
@@ -980,11 +985,107 @@ def test_minimum_audit_excludes_test_and_scanner_dependencies(
     assert all(not item.get("skip_reason") and not item["vulns"] for item in report["dependencies"])
 
 
+def test_build_audit_survives_a_runtime_artifact_install_failure(
+    candidate_dir, tmp_path, bash_executable
+):
+    _copy_audit_inputs(candidate_dir, tmp_path)
+    wheel = next((tmp_path / "candidate/dist").glob("*.whl"))
+    wheel.write_bytes(b"corrupted artifact download")
+    environment = {**os.environ, "UV_PYTHON": sys.executable}
+    result = _run_runtime_audit(tmp_path, bash_executable, "runtime", environment)
+    assert result.returncode != 0, result.stdout + result.stderr
+    steps = _workflow("ci.yml")["jobs"]["dependency-audit"]["steps"]
+    command = next(
+        (
+            step["run"]
+            for step in steps
+            if step.get("name") == "Audit canonical build dependencies strictly"
+        ),
+        "true",
+    )
+    subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=environment,
+        check=True,
+    )
+    reports = tmp_path / "audit-reports"
+    assert int((reports / "runtime-resolution.status").read_text()) != 0
+    assert (reports / "runtime-resolution.stderr").read_text()
+    report = json.loads((reports / "build.json").read_text())
+    assert report["dependencies"]
+    assert (reports / "build.status").read_text().strip() == "0"
+
+
+def test_prerelease_candidate_executes_installed_integration_contracts(
+    candidate_dir, tmp_path, bash_executable
+):
+    _copy_audit_inputs(candidate_dir, tmp_path)
+    for name in ("test_wheel.py", "readme_smoke.py"):
+        shutil.copy2(ROOT / "scripts/ci" / name, tmp_path / "scripts/ci" / name)
+    for relative in ("README.md", "mkdocs.yml"):
+        shutil.copy2(ROOT / relative, tmp_path / relative)
+    for directory in ("tests", "examples", "docs"):
+        shutil.copytree(ROOT / directory, tmp_path / directory)
+    marker = tmp_path / "integration-executed.json"
+    test = tmp_path / "tests/test_integration_surfaces.py"
+    original = test.read_text()
+    probe = (
+        "\ndef test_prerelease_installed_integration_probe():\n"
+        "    import json\n"
+        "    from ml4t.models import ResultsFrame, backtest_datafeed_inputs\n"
+        "    frame = ResultsFrame(columns=('asset',), rows=(('A',),))\n"
+        "    assert frame.to_polars().to_dicts() == [{'asset': 'A'}]\n"
+        "    from ml4t.specs.market_data import FeedSpec\n"
+        "    handoff = backtest_datafeed_inputs(prices_path='prices.parquet',\n"
+        "        schema=FeedSpec(time_contract_version=2, calendar=None))\n"
+        "    assert FeedSpec.from_mapping(handoff.feed_spec).resolve_calendar() is None\n"
+        f"    Path({str(marker)!r}).write_text(json.dumps(handoff.feed_spec))\n"
+    )
+    test.write_text(original + probe)
+    steps = _workflow("ci.yml")["jobs"]["python-prerelease"]["steps"]
+    command = next(
+        step["run"]
+        for step in steps
+        if step.get("name")
+        in {"Test installed core candidate", "Test installed core and integration candidate"}
+    ).replace("${{ steps.setup-python.outputs.python-path }}", sys.executable)
+    environment = {**os.environ, "UV_PYTHON": sys.executable}
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert marker.is_file(), "prerelease qualification skipped installed integration contracts"
+    reports = tmp_path / "audit-reports"
+    core = (reports / "runtime-core-requirements.txt").read_text()
+    integration = (reports / "runtime-integration-requirements.txt").read_text()
+    assert "ml4t-specs==" not in core and "polars==" not in core
+    assert "ml4t-specs==" in integration and "polars==" in integration
+    assert "torch==" not in integration
+    test.write_text(
+        original + probe.replace("frame.to_polars()", "frame.to_polars(unexpected=True)")
+    )
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "unexpected" in result.stdout + result.stderr
+
+
 def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_findings(
     tmp_path, bash_executable, pinned_dependency_audit
 ):
     from scripts.ci import candidate
 
+    interpreter = subprocess.check_output(["uv", "python", "find", "3.12"], text=True).strip()
     scripts = tmp_path / "scripts/ci"
     scripts.mkdir(parents=True)
     shutil.copy2(ROOT / "scripts/ci/dependency_audit.sh", scripts / "dependency_audit.sh")
@@ -992,22 +1093,31 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
     policy.mkdir(parents=True)
     shutil.copy2(pinned_dependency_audit, policy / "dependency_audit.py")
     environment = tmp_path / "runtime"
-    subprocess.run(["uv", "venv", str(environment), "--python", sys.executable], check=True)
+    subprocess.run(["uv", "venv", str(environment), "--python", interpreter], check=True)
     subprocess.run(
-        ["uv", "pip", "install", "--python", str(environment), "numpy<2.6", "Jinja2==3.1.5"],
+        [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            str(environment),
+            "numpy<2.6",
+            "Jinja2==3.1.5",
+            "htmlmin==0.1.12",
+        ],
         check=True,
     )
     reports = tmp_path / "audit-reports"
     candidate.freeze_requirements(reports / "runtime-all-requirements.txt", str(environment))
     core = tmp_path / "core"
-    subprocess.run(["uv", "venv", str(core), "--python", sys.executable], check=True)
+    subprocess.run(["uv", "venv", str(core), "--python", interpreter], check=True)
     subprocess.run(["uv", "pip", "install", "--python", str(core), "numpy<2.6"], check=True)
     candidate.freeze_requirements(reports / "runtime-core-requirements.txt", str(core))
     baseline = tmp_path / ".audit-base/pyproject.toml"
     baseline.parent.mkdir()
     metadata = (
         '[project]\nname="ml4t-models"\nversion="0.0.0"\ndependencies=["numpy<2.6"]\n'
-        '[project.optional-dependencies]\nall=["Jinja2==3.1.5"]\n'
+        '[project.optional-dependencies]\nall=["Jinja2==3.1.5", "htmlmin==0.1.12"]\n'
         '[build-system]\nrequires=[]\nbuild-backend="unavailable_backend_must_not_execute"\n'
     )
     baseline.write_text(metadata)
@@ -1020,7 +1130,7 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
     )
     env = {
         **os.environ,
-        "UV_PYTHON": sys.executable,
+        "UV_PYTHON": interpreter,
         "BASE_SHA": "a" * 40,
         "GITHUB_EVENT_NAME": "pull_request",
         "RELEASE_VERSION": "",
@@ -1046,3 +1156,20 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
     baseline.write_text(metadata)
     env["RELEASE_VERSION"] = "0.1.6"
     audit(1)
+    env["RELEASE_VERSION"] = ""
+    baseline.write_text(
+        metadata.replace('dependencies=["numpy<2.6"]', 'dynamic=["dependencies"]').replace(
+            'build-backend="unavailable_backend_must_not_execute"',
+            'build-backend="poisoned_backend"\nbackend-path=["."]',
+        )
+    )
+    marker = baseline.parent / "backend-executed"
+    (baseline.parent / "poisoned_backend.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('unexpected backend execution')\n"
+        "raise RuntimeError('baseline backend must not run')\n"
+    )
+    audit(2)
+    assert not marker.exists()
+    diagnostic = (reports / "runtime-all-base-resolution.stderr").read_text()
+    assert "requires static dependency metadata" in diagnostic

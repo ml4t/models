@@ -61,8 +61,11 @@ def _new_venv(root: Path, name: str, python_version: str) -> Path:
 
 def _installed_test_paths(root: Path, mode: str) -> list[str]:
     tests = root / "tests"
-    if mode == "core":
-        return [str(tests / name) for name in CORE_TESTS]
+    if mode in {"core", "integration"}:
+        names = CORE_TESTS
+        if mode == "integration":
+            names += ("test_integration_backtest.py", "test_integration_surfaces.py")
+        return [str(tests / name) for name in names]
     return [
         str(path)
         for path in sorted(tests.glob("test_*.py"))
@@ -190,8 +193,9 @@ def test_wheel(
         _run([str(core_python), "-I", script, "--blocks", str(blocks)])
 
         test_python = core_python
-        if mode == "full":
-            test_python = _new_venv(root, "full", python_version)
+        if mode in {"full", "integration"}:
+            extra = "all" if mode == "full" else "integration"
+            test_python = _new_venv(root, mode, python_version)
             _run(
                 [
                     "uv",
@@ -199,11 +203,11 @@ def test_wheel(
                     "install",
                     "--python",
                     str(test_python),
-                    f"{wheel}[all]",
+                    f"{wheel}[{extra}]",
                 ]
             )
             if audit_dir is not None:
-                _inventory(test_python, audit_dir / "runtime-all-requirements.txt")
+                _inventory(test_python, audit_dir / f"runtime-{extra}-requirements.txt")
             _run(
                 [
                     "uv",
@@ -212,9 +216,9 @@ def test_wheel(
                     "--python",
                     str(test_python),
                     "pytest>=9.0.3",
-                    "pytest-cov>=5.0.0",
+                    *(["pytest-cov>=5.0.0"] if mode == "full" else []),
                     "ty>=0.0.32",
-                    f"{wheel}[docs]",
+                    *([f"{wheel}[docs]"] if mode == "full" else []),
                 ]
             )
         else:
@@ -265,7 +269,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("candidate_dir", type=Path)
     parser.add_argument("--python-version", required=True)
-    parser.add_argument("--mode", choices=("full", "core"), required=True)
+    parser.add_argument("--mode", choices=("full", "core", "integration"), required=True)
     parser.add_argument("--audit-dir", type=Path)
     args = parser.parse_args()
     test_wheel(args.candidate_dir, args.python_version, args.mode, audit_dir=args.audit_dir)

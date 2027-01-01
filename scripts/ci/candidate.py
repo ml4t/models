@@ -33,30 +33,74 @@ def freeze_requirements(destination: Path, python: str, *, exclude_project: bool
     destination.write_text(inventory, encoding="utf-8")
 
 
+def _install_build_requirements(
+    source: Path, environment: str, requirements: Path, target: str
+) -> None:
+    metadata = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))
+    declared = metadata["build-system"]["requires"]
+    previous = requirements.read_text(encoding="utf-8") if requirements.exists() else ""
+    requirements.write_text(previous + "\n".join(["pyproject-hooks", *declared]) + "\n")
+    install = ["uv", "pip", "install", "--python", environment, "-r", str(requirements)]
+    subprocess.run(install, check=True)
+    hook_requirements = requirements.with_name(f"build-{target}-requirements.json")
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "--no-project",
+            "--python",
+            environment,
+            "python",
+            "-c",
+            "import json, sys, tomllib\n"
+            "from pathlib import Path\n"
+            "from pyproject_hooks import BuildBackendHookCaller\n"
+            "build = tomllib.loads(Path('pyproject.toml').read_text())['build-system']\n"
+            "backend = BuildBackendHookCaller('.', build['build-backend'], "
+            "backend_path=build.get('backend-path'))\n"
+            "hook = getattr(backend, 'get_requires_for_build_' + sys.argv[1])\n"
+            "Path(sys.argv[2]).write_text(json.dumps(hook({})))\n",
+            target,
+            str(hook_requirements),
+        ],
+        cwd=source,
+        check=True,
+    )
+    additional = json.loads(hook_requirements.read_text(encoding="utf-8"))
+    requirements.write_text(requirements.read_text(encoding="utf-8") + "\n".join(additional) + "\n")
+    subprocess.run(install, check=True)
+
+
 def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None:
-    """Build with the declared build environment and retain its resolved audit inventory."""
+    """Build and audit the actual environment, including PEP 517 hook requirements."""
+    candidate_dir = candidate_dir.resolve()
     candidate_dir.mkdir(parents=True, exist_ok=True)
     requirements = candidate_dir / "build-requirements.in"
-    metadata = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-    requirements.write_text("\n".join(metadata["build-system"]["requires"]) + "\n")
+    requirements.write_text("", encoding="utf-8")
+    source = Path.cwd()
     with tempfile.TemporaryDirectory(prefix=".venv-build-", dir=candidate_dir.parent) as directory:
         environment = str(Path(directory).resolve())
         subprocess.run(["uv", "venv", "--python", python, environment], check=True)
+        command = [
+            "uv",
+            "build",
+            "--no-build-isolation",
+            "--python",
+            environment,
+            "--out-dir",
+            str(candidate_dir / "dist"),
+        ]
+        if not wheel_only:
+            _install_build_requirements(source, environment, requirements, "sdist")
+            subprocess.run([*command, "--sdist", str(source)], check=True)
+            (sdist,) = (candidate_dir / "dist").glob("*.tar.gz")
+            extracted = Path(directory) / "source"
+            with tarfile.open(sdist, "r:gz") as archive:
+                archive.extractall(extracted, filter="data")
+            (source,) = extracted.iterdir()
+        _install_build_requirements(source, environment, requirements, "wheel")
         subprocess.run(
-            ["uv", "pip", "install", "--python", environment, "-r", str(requirements)],
-            check=True,
-        )
-        subprocess.run(
-            [
-                "uv",
-                "build",
-                *(["--wheel"] if wheel_only else []),
-                "--no-build-isolation",
-                "--python",
-                environment,
-                "--out-dir",
-                str(candidate_dir / "dist"),
-            ],
+            [*command, "--wheel", str(source)],
             check=True,
         )
         freeze_requirements(candidate_dir / "build-requirements.txt", environment)

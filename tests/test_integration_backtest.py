@@ -496,6 +496,7 @@ def test_model_handoff_preserves_bar_grid_without_specs_dependency(monkeypatch) 
 def test_calendar_free_model_handoff_preserves_observation_scale_across_timestamp_gaps(
     annualization: float,
 ) -> None:
+    pytest.importorskip("torch")
     from ml4t.models import LSTMPortfolioConfig, LSTMPortfolioModel, PortfolioSequenceBatch
 
     rng = np.random.default_rng(103)
