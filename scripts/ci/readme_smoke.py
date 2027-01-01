@@ -9,7 +9,7 @@ from functools import cache
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -51,7 +51,16 @@ class _PythonBlocks(HTMLParser):
         values = dict(attrs)
         if identifier := values.get("id"):
             self.ids.add(identifier)
-        if link := values.get("src" if tag == "img" else "href" if tag == "a" else ""):
+        if tag == "a" and (identifier := values.get("name")):
+            self.ids.add(identifier)
+        attribute = (
+            "href"
+            if tag in {"a", "area", "link"}
+            else "src"
+            if tag in {"img", "script", "iframe", "source", "audio", "video", "track"}
+            else ""
+        )
+        if link := values.get(attribute):
             self.links.append(link)
         classes = (values.get("class") or "").casefold().split()
         if tag == "h2" and self.section is not None:
@@ -139,11 +148,15 @@ def _document_links(path: Path, config_file: Path) -> tuple[list[str], set[str]]
             elif isinstance(node, nodes.image):
                 links.append(node["uri"])
         return links, identifiers
-    parser = _blocks(path.read_text(encoding="utf-8"), config_file)
+    if path.suffix.lower() == ".html":
+        parser = _PythonBlocks()
+        parser.feed(path.read_text(encoding="utf-8"))
+    else:
+        parser = _blocks(path.read_text(encoding="utf-8"), config_file)
     return parser.links, parser.ids
 
 
-def check_documentation_links(root: Path) -> None:
+def check_documentation_links(root: Path, *, site: Path | None = None) -> None:
     root = root.resolve()
     documents = [
         root / name
@@ -154,20 +167,73 @@ def check_documentation_links(root: Path) -> None:
     if not documents:
         raise ValueError(f"No root documentation in {root}")
     config = root / "mkdocs.yml"
+    site_url = ""
+    if site is not None:
+        site = site.resolve()
+        settings = _configuration(config.resolve())
+        if not settings.site_url:
+            raise ValueError("site_url is required to validate generated documentation links")
+        site_url = settings.site_url.rstrip("/") + "/"
+        excluded = None
+        if settings.theme.custom_dir and Path(settings.theme.custom_dir).is_relative_to(
+            settings.docs_dir
+        ):
+            excluded = site / Path(settings.theme.custom_dir).relative_to(settings.docs_dir)
+        pages = sorted(
+            page
+            for page in site.rglob("*.html")
+            if excluded is None or not page.is_relative_to(excluded)
+        )
+        if not pages:
+            raise ValueError(f"No generated HTML pages in {site}")
+        documents.extend(pages)
+    origin = urlsplit(site_url)
+    prefix = unquote(origin.path)
     rendered = {path: _document_links(path, config) for path in documents}
+    references = 0
     for path in documents:
+        generated = site is not None and path.is_relative_to(site)
+        boundary = root
+        page_url = ""
+        suffixes = {".md", ".rst", ".html"}
+        if generated:
+            assert site is not None
+            boundary = site
+            relative = path.relative_to(site).as_posix()
+            if path.name == "index.html":
+                relative = relative.removesuffix("index.html")
+            page_url = urljoin(site_url, relative)
+            suffixes = {".html"}
         for link in rendered[path][0]:
-            url = urlsplit(link)
-            if url.scheme or url.netloc:
-                continue
-            target = (path.parent / unquote(url.path)).resolve() if url.path else path
-            if not target.is_relative_to(root) or not target.exists():
-                raise ValueError(f"{path.name}: local link has no target: {link}")
-            if url.fragment and target.suffix in {".md", ".rst"}:
+            if generated:
+                assert site is not None
+                url = urlsplit(urljoin(page_url, link))
+                url_path = unquote(url.path)
+                if (
+                    url.scheme not in {"http", "https"}
+                    or url.netloc.casefold() != origin.netloc.casefold()
+                    or not url_path.startswith(prefix)
+                ):
+                    continue
+                target = (site / url_path.removeprefix(prefix)).resolve()
+                if url_path.endswith("/") or target.is_dir():
+                    target = (target / "index.html").resolve()
+            else:
+                url = urlsplit(link)
+                if url.scheme or url.netloc:
+                    continue
+                target = (path.parent / unquote(url.path)).resolve() if url.path else path
+            references += 1
+            if not target.is_relative_to(boundary) or not target.exists():
+                raise ValueError(f"{path.relative_to(boundary)}: local link has no target: {link}")
+            if url.fragment and target.suffix.lower() in suffixes:
                 if target not in rendered:
                     rendered[target] = _document_links(target, config)
                 if unquote(url.fragment) not in rendered[target][1]:
-                    raise ValueError(f"{path.name}: local link has no anchor: {link}")
+                    raise ValueError(
+                        f"{path.relative_to(boundary)}: local link has no anchor: {link}"
+                    )
+    print(f"Parsed {len(rendered)} documentation files; validated {references} local links")
 
 
 def execute_blocks(
@@ -291,13 +357,14 @@ def main() -> None:
     parser.add_argument("--expected-version")
     parser.add_argument("--readme", type=Path, default=Path(__file__).parents[2] / "README.md")
     parser.add_argument("--quickstart", type=Path)
+    parser.add_argument("--site", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-links", action="store_true")
     mode.add_argument("--write-blocks", type=Path)
     mode.add_argument("--blocks", type=Path)
     args = parser.parse_args()
     if args.check_links:
-        check_documentation_links(args.readme.parent)
+        check_documentation_links(args.readme.parent, site=args.site)
     elif args.write_blocks:
         from importlib.metadata import version
 

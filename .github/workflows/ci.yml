@@ -261,7 +261,7 @@ jobs:
 
       - name: Check documentation links
         if: ${{ !cancelled() && steps.docs-dependencies.outcome == 'success' }}
-        run: uv run python scripts/ci/readme_smoke.py --check-links
+        run: uv run python scripts/ci/readme_smoke.py --check-links --site site
 
   build-candidate:
     if: needs.policy.outputs.docs_only != 'true'

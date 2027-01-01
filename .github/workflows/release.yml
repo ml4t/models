@@ -199,6 +199,7 @@ jobs:
           ML4T_DOCS_SITE=site RELEASE_COMMIT="$ML4T_DOCS_COMMIT" \
             RELEASE_VERSION="$ML4T_DOCS_VERSION" \
             uv run python scripts/ci/verify_docs_deployment.py
+          uv run python scripts/ci/readme_smoke.py --check-links --site site
 
       - name: Require deploy credentials
         env:

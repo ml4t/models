@@ -695,6 +695,7 @@ def documentation_job_inputs(tmp_path):
         "pyproject.toml",
         "LICENSE",
         "scripts/ci/readme_smoke.py",
+        "scripts/ci/verify_docs_deployment.py",
         "tests/test_release_workflow.py",
         "tests/test_examples.py",
     ):
@@ -713,6 +714,11 @@ def _run_documentation_job(directory, bash_executable, *, core_only=False):
     )
     if core_only:
         command = command.split("uv run pytest", 1)[0]
+    command = (
+        next(step["run"] for step in job["steps"] if step.get("name") == "Build docs")
+        + "\n"
+        + command
+    )
     command += "\n" + "\n".join(
         step["run"]
         for step in job["steps"]
@@ -727,6 +733,7 @@ def _run_documentation_job(directory, bash_executable, *, core_only=False):
             "PYTHONPATH": str(ROOT),
             "UV_PROJECT_ENVIRONMENT": sys.prefix,
             "UV_NO_SYNC": "1",
+            "ML4T_DOCS_COMMIT": COMMIT,
         },
         capture_output=True,
         text=True,
@@ -2111,6 +2118,79 @@ def test_installed_contracts_run_after_inventory_failure_and_still_block_the_pro
     assert (reports / f"{phase}-resolution.status").read_text().strip() != "0"
 
 
+@pytest.mark.parametrize("failure", ["runtime", "tested", "drift"])
+def test_runtime_inventory_failure_cannot_suppress_independent_tooling_audits(
+    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit, failure
+):
+    _copy_installed_inputs(candidate_dir, tmp_path)
+    if failure == "drift":
+        producer = tmp_path / "scripts/ci/test_wheel.py"
+        original = producer.read_text()
+        producer.write_text(
+            original.replace(
+                "        _inventory(python, tested_inventory)",
+                '        _run(["uv", "pip", "install", "--python", str(python), "numpy==2.3.4"])\n'
+                "        _inventory(python, tested_inventory)",
+                1,
+            )
+        )
+    else:
+        producer = tmp_path / "scripts/ci/candidate.py"
+        original = producer.read_text()
+        producer.write_text(
+            original.replace(
+                '"freeze",',
+                '"freeze", *( ["--invalid-inventory-option"] if '
+                f'destination.name.startswith("{failure}-") else []),',
+                1,
+            )
+        )
+    steps = _workflow("ci.yml")["jobs"]["stable-platform"]["steps"]
+    command = next(step["run"] for step in steps if step.get("name") == "Test installed candidate")
+    command = command.replace("${{ steps.setup-python.outputs.python-path }}", sys.executable)
+    settings = {**os.environ, "UV_PYTHON": sys.executable}
+    installed = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=settings,
+        capture_output=True,
+        text=True,
+    )
+    (tmp_path / f"{failure}-inventory.stdout").write_text(installed.stdout)
+    (tmp_path / f"{failure}-inventory.stderr").write_text(installed.stderr)
+    assert installed.returncode != 0, "runtime inventory defects must remain blocking"
+    reason = (
+        "tooling changed the exported runtime"
+        if failure == "drift"
+        else "--invalid-inventory-option"
+    )
+    assert reason in installed.stdout + installed.stderr
+    reports = tmp_path / "audit-reports"
+    for profile in ("core", "all"):
+        inventory = reports / f"tooling/test-tools-{profile}-requirements.txt"
+        assert inventory.is_file(), (
+            "runtime inventory failure suppressed available tooling inventory"
+        )
+        assert "pytest==" in inventory.read_text()
+    command = next(
+        step["run"] for step in steps if step.get("name") == "Audit installed test tooling strictly"
+    )
+    audited = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env=settings,
+        capture_output=True,
+        text=True,
+    )
+    (tmp_path / f"{failure}-tooling-audit.stdout").write_text(audited.stdout)
+    (tmp_path / f"{failure}-tooling-audit.stderr").write_text(audited.stderr)
+    assert audited.returncode == 0, audited.stdout + audited.stderr
+    for profile in ("core", "all", "renderer"):
+        report = json.loads((reports / f"test-tools-{profile}.json").read_text())
+        assert report["dependencies"]
+        assert (reports / f"test-tools-{profile}.status").read_text().strip() == "0"
+
+
 def test_prerelease_candidate_executes_installed_integration_contracts(
     candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
 ):
@@ -3029,6 +3109,69 @@ def test_strict_docs_rejects_a_missing_site_anchor(documentation_job_inputs, cro
         command, cwd=documentation_job_inputs, env=settings, capture_output=True, text=True
     )
     assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+
+
+@pytest.mark.parametrize("target", ["anchor", "cross-page", "route", "absolute-route"])
+def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
+    documentation_job_inputs, bash_executable, target
+):
+    directory = documentation_job_inputs
+    source = directory / "docs/user-guide/index.md"
+    destination = source if target == "anchor" else directory / "docs/getting-started/quickstart.md"
+    destination.write_text(destination.read_text() + "\n## Qualified CI HTML heading\n")
+    links = {
+        "anchor": ("#missing-ci-html-heading", "#qualified-ci-html-heading"),
+        "cross-page": (
+            "../getting-started/quickstart/#missing-ci-html-heading",
+            "../getting-started/quickstart/#qualified-ci-html-heading",
+        ),
+        "route": (
+            "/docs/models/missing-ci-html-route/",
+            "/docs/models/getting-started/quickstart/",
+        ),
+        "absolute-route": (
+            "https://www.ml4trading.io/docs/models/missing-ci-html-route/",
+            "https://www.ml4trading.io/docs/models/getting-started/quickstart/",
+        ),
+    }
+    broken, corrected = links[target]
+    original = source.read_text()
+    step = next(
+        step["run"]
+        for step in _workflow("ci.yml")["jobs"]["docs"]["steps"]
+        if step.get("name") == "Check documentation links"
+    )
+    settings = {
+        **os.environ,
+        "PYTHONPATH": str(ROOT) + os.pathsep + str(ROOT / "src"),
+        "UV_PROJECT_ENVIRONMENT": sys.prefix,
+        "UV_NO_SYNC": "1",
+    }
+    for link, expected in ((broken, False), (corrected, True)):
+        source.write_text(original + f'\n<a href="{link}">Local HTML link</a>\n')
+        built = subprocess.run(
+            [sys.executable, "-m", "mkdocs", "build", "--strict"],
+            cwd=directory,
+            env=settings,
+            capture_output=True,
+            text=True,
+        )
+        assert built.returncode == 0, built.stdout + built.stderr
+        result = subprocess.run(
+            [bash_executable, "-e", "-c", step],
+            cwd=directory,
+            env=settings,
+            capture_output=True,
+            text=True,
+        )
+        label = "accepted" if expected else "rejected"
+        (directory / f"raw-html-{target}-{label}.stdout").write_text(result.stdout)
+        (directory / f"raw-html-{target}-{label}.stderr").write_text(result.stderr)
+        assert (result.returncode == 0) == expected, (
+            "prose CI did not validate reader-visible raw HTML links: "
+            + result.stdout
+            + result.stderr
+        )
 
 
 @pytest.mark.parametrize("missing", ["file", "anchor"])

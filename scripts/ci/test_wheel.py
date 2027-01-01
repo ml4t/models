@@ -280,16 +280,20 @@ def _test_profile(
             raise RuntimeError(
                 f"{mode} tooling changed the exported runtime: {sorted(before - after)}"
             )
-        if audit_dir is not None:
+    except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+        inventory_failure = inventory_failure or error
+        print(f"{mode} test environment inventory failed: {error}", file=sys.stderr)
+    if audit_dir is not None:
+        try:
             tooling = audit_dir / "tooling" / f"test-tools-{extra}-requirements.txt"
             _inventory(
                 python,
                 tooling,
                 include=(*tools, *(["ml4t-models[docs]"] if mode == "full" else [])),
             )
-    except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
-        inventory_failure = inventory_failure or error
-        print(f"{mode} test environment inventory failed: {error}", file=sys.stderr)
+        except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+            inventory_failure = inventory_failure or error
+            print(f"{mode} tooling inventory failed: {error}", file=sys.stderr)
     _test_contracts(python, root, mode)
     if inventory_failure is not None:
         raise inventory_failure
