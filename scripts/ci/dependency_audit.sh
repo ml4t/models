@@ -137,18 +137,21 @@ resolve() {
 candidate_profile=candidate
 base_profile=base
 decision=decision
+candidate_status=0
 if [[ "${1:-}" == --optional ]]; then
   [[ "$2" == runtime-all || "$2" == runtime-integration ]]
   candidate_profile="$2-candidate"
   base_profile="$2-base"
   decision="$2-decision"
   : > "audit-reports/$candidate_profile.json"
-  record_resolution "$candidate_profile" cp "$3" "audit-reports/$candidate_profile-requirements.txt"
+  record_resolution "$candidate_profile" cp "$3" "audit-reports/$candidate_profile-requirements.txt" || candidate_status=$?
 else
-  resolve candidate .
+  : > "audit-reports/$candidate_profile.json"
+  resolve candidate . || candidate_status=$?
 fi
-candidate_status=0
-scan "$candidate_profile" "audit-reports/$candidate_profile-requirements.txt" || candidate_status=$?
+if [[ "$candidate_status" == 0 ]]; then
+  scan "$candidate_profile" "audit-reports/$candidate_profile-requirements.txt" || candidate_status=$?
+fi
 decision_status=$candidate_status
 if [[ -n "$RELEASE_VERSION" || "$GITHUB_EVENT_NAME" != pull_request && "$GITHUB_EVENT_NAME" != push || \
       "$GITHUB_EVENT_NAME" == push && "${BASE_SHA:-}" == 0000000000000000000000000000000000000000 ]]; then
@@ -159,10 +162,20 @@ else
     printf 'Missing or invalid trusted baseline SHA; comparison cannot proceed\n' >&2
     exit 2
   }
-  resolve "$base_profile" .audit-base
+  : > "audit-reports/$base_profile.json"
   base_status=0
-  scan "$base_profile" "audit-reports/$base_profile-requirements.txt" || base_status=$?
-  [[ "$candidate_status" -le 1 && "$base_status" -le 1 ]] || exit 2
+  resolve "$base_profile" .audit-base || base_status=$?
+  if [[ "$base_status" == 0 ]]; then
+    scan "$base_profile" "audit-reports/$base_profile-requirements.txt" || base_status=$?
+  fi
+  if [[ "$candidate_status" -gt 1 || "$base_status" -gt 1 ]]; then
+    : > "audit-reports/$decision.jsonl"
+    printf 'Cannot compare invalid audit inputs: candidate=%s baseline=%s\n' \
+      "$candidate_status" "$base_status" > "audit-reports/$decision.stderr"
+    printf '2\n' > "audit-reports/$decision.status"
+    cat "audit-reports/$decision.stderr" >&2
+    exit 2
+  fi
   decision_status=0
   python .audit-policy/scripts/dependency_audit.py --scope models/contributor \
     --candidate "audit-reports/$candidate_profile.json" --baseline "audit-reports/$base_profile.json" \

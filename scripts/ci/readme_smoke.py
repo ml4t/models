@@ -169,11 +169,12 @@ def execute_document(
     execute_blocks(blocks, namespace, filename=str(path))
 
 
-def _execute_in_directory(function, args, kwargs, directory):
+def _execute_in_directory(function, args, kwargs, directory, completed):
     import os
 
     os.chdir(directory)
     function(*args, **kwargs)
+    completed.set()
 
 
 def execute_isolated(function: Callable[..., None], *args: object, **kwargs: object) -> None:
@@ -181,12 +182,14 @@ def execute_isolated(function: Callable[..., None], *args: object, **kwargs: obj
     import tempfile
 
     with tempfile.TemporaryDirectory(prefix="document-") as directory:
-        process = multiprocessing.get_context("spawn").Process(
-            target=_execute_in_directory, args=(function, args, kwargs, directory)
+        context = multiprocessing.get_context("spawn")
+        completed = context.Event()
+        process = context.Process(
+            target=_execute_in_directory, args=(function, args, kwargs, directory, completed)
         )
         process.start()
         process.join()
-        if process.exitcode != 0:
+        if process.exitcode != 0 or not completed.is_set():
             raise RuntimeError("document failed in an isolated process")
 
 

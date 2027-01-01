@@ -700,11 +700,13 @@ def documentation_job_inputs(tmp_path):
     return tmp_path
 
 
-def _run_documentation_job(directory, bash_executable):
+def _run_documentation_job(directory, bash_executable, *, core_only=False):
     job = _workflow("ci.yml")["jobs"]["docs"]
     command = next(
         step["run"] for step in job["steps"] if step.get("name") == "Execute documentation examples"
     )
+    if core_only:
+        command = command.split("uv run pytest", 1)[0]
     return subprocess.run(
         [bash_executable, "-e", "-c", command],
         cwd=directory,
@@ -1045,6 +1047,45 @@ def test_docs_job_rejects_files_and_process_state_supplied_by_another_page(
     assert failure in result.stdout + result.stderr
     second.write_text(original + block(producer) + block(consumer))
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("quickstart", [False, True])
+def test_docs_job_rejects_zero_exit_before_later_blocks_execute(
+    documentation_job_inputs, bash_executable, quickstart
+):
+    if quickstart:
+        path = documentation_job_inputs / "README.md"
+        original = path.read_text()
+    else:
+        path = documentation_job_inputs / "docs/getting-started/early-exit.md"
+        original = ""
+    blocks = (
+        "\n```python\nimport sys\nsys.exit(0)\n```\n"
+        "\n```python\nfrom ml4t.models import PCAConfig\nPCAConfig(n_factor=1)\n```\n"
+    )
+
+    def write(source):
+        path.write_text(
+            original.replace("\n## Model Families", source + "\n## Model Families", 1)
+            if quickstart
+            else original + source
+        )
+
+    write(blocks)
+    result = _run_documentation_job(documentation_job_inputs, bash_executable, core_only=quickstart)
+    (documentation_job_inputs / "early-exit.stdout").write_text(result.stdout)
+    (documentation_job_inputs / "early-exit.stderr").write_text(result.stderr)
+    assert result.returncode != 0, "a successful worker exit hid an unexecuted broken example"
+    write(blocks.replace("sys.exit(0)", "assert sys.version_info >= (3, 12)"))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable, core_only=quickstart)
+    assert result.returncode != 0 and "TypeError" in result.stdout + result.stderr
+    write(
+        blocks.replace("sys.exit(0)", "assert sys.version_info >= (3, 12)").replace(
+            "n_factor=", "n_factors="
+        )
+    )
+    result = _run_documentation_job(documentation_job_inputs, bash_executable, core_only=quickstart)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -2144,7 +2185,7 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
 
 
 @pytest.mark.parametrize("optional", [False, True])
-def test_failed_baseline_lookup_retains_candidate_scan_and_blocks_comparison(
+def test_failed_comparison_input_keeps_the_independent_scan_and_blocks_comparison(
     tmp_path, bash_executable, pinned_dependency_audit, optional
 ):
     from scripts.ci import candidate
@@ -2270,3 +2311,35 @@ def test_failed_baseline_lookup_retains_candidate_scan_and_blocks_comparison(
     assert result.returncode == 0, result.stdout + result.stderr
     decision = "runtime-all-decision.jsonl" if optional else "decision.jsonl"
     assert (reports / decision).is_file()
+    base_profile = "runtime-all-base" if optional else "base"
+    base_report = reports / f"{base_profile}.json"
+    shutil.copy2(base_report, reports / f"{base_profile}-before-candidate-failure.json")
+    base_report.unlink()
+    if optional:
+        requirements.unlink()
+    else:
+        (tmp_path / "pyproject.toml").write_text(
+            metadata.replace("dev=[]", 'dev=["missing-ci-contributor-probe==0"]')
+        )
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+    for suffix, value in (
+        ("stdout", result.stdout),
+        ("stderr", result.stderr),
+        ("status", str(result.returncode)),
+    ):
+        (reports / f"unavailable-candidate-{profile}.{suffix}").write_text(value)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert base_report.is_file(), (
+        "candidate resolution failure suppressed the trusted baseline scan"
+    )
+    baseline_report = json.loads(base_report.read_text())
+    assert baseline_report["dependencies"]
+    assert (reports / f"{base_profile}.status").read_text().strip() == "0"
+    assert (reports / decision.replace(".jsonl", ".status")).read_text().strip() == "2"
+    assert "invalid audit inputs" in (reports / decision.replace(".jsonl", ".stderr")).read_text()
+    if optional:
+        candidate.freeze_requirements(requirements, str(environment))
+    else:
+        (tmp_path / "pyproject.toml").write_text(metadata)
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
