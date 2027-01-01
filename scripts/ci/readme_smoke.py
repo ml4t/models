@@ -102,26 +102,35 @@ def extract_python_blocks(source: str, *, config_file: Path = CONFIG) -> list[tu
 def execute_blocks(
     blocks: list[tuple[str, bool]], namespace: dict[str, object], *, filename: str
 ) -> None:
+    import builtins
     import codeop
     import doctest
 
-    compiler = codeop.Compile()
-    compiler.flags = 0
-    for source, console in blocks:
-        if console:
-            test = doctest.DocTestParser().get_doctest(source, namespace, filename, filename, 0)
-            runner = doctest.DocTestRunner(verbose=False, optionflags=doctest.FAIL_FAST)
-            for example in test.examples:
-                if not example.options.get(doctest.SKIP, False):
-                    with suppress(SyntaxError, OverflowError, ValueError):
-                        compiler(example.source, filename, "single")
-                single = doctest.DocTest([example], namespace, filename, filename, 0, None)
-                single.globs = namespace
-                result = runner.run(single, compileflags=compiler.flags, clear_globs=False)
-                if result.failed:
-                    raise RuntimeError(f"doctest failed in {filename}")
+    missing = object()
+    previous = vars(builtins).pop("_", missing)
+    try:
+        compiler = codeop.Compile()
+        compiler.flags = 0
+        for source, console in blocks:
+            if console:
+                test = doctest.DocTestParser().get_doctest(source, namespace, filename, filename, 0)
+                runner = doctest.DocTestRunner(verbose=False, optionflags=doctest.FAIL_FAST)
+                for example in test.examples:
+                    if not example.options.get(doctest.SKIP, False):
+                        with suppress(SyntaxError, OverflowError, ValueError):
+                            compiler(example.source, filename, "single")
+                    single = doctest.DocTest([example], namespace, filename, filename, 0, None)
+                    single.globs = namespace
+                    result = runner.run(single, compileflags=compiler.flags, clear_globs=False)
+                    if result.failed:
+                        raise RuntimeError(f"doctest failed in {filename}")
+            else:
+                exec(compile(source, filename, "exec", dont_inherit=True), namespace)
+    finally:
+        if previous is missing:
+            vars(builtins).pop("_", None)
         else:
-            exec(compile(source, filename, "exec", dont_inherit=True), namespace)
+            vars(builtins)["_"] = previous
 
 
 def execute_document(

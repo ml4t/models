@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import os
@@ -567,6 +568,13 @@ def _build_phase_project(tmp_path, exact_pins):
         shutil.copy2(ROOT / "scripts/ci" / name, scripts / name)
 
 
+def _stage_canonical_build_inputs(directory):
+    destination = directory / "canonical-inputs/candidate"
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in (directory / "candidate").glob("build*-requirements.*"):
+        shutil.copy2(path, destination / path.name)
+
+
 @pytest.mark.parametrize("exact_pins", [False, True])
 def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(
     tmp_path, bash_executable, exact_pins, pinned_dependency_audit
@@ -587,6 +595,7 @@ def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(
         if line.startswith("BUILD-PHASE=")
     )
     assert versions["sdist"] != versions["wheel"], output
+    _stage_canonical_build_inputs(tmp_path)
     steps = _workflow("ci.yml")["jobs"]["dependency-audit"]["steps"]
     command = next(
         step["run"]
@@ -642,6 +651,8 @@ def test_build_backend_failure_preserves_actual_phase_inventories_and_audits(
         in (reports / f"{profile}-resolution.stderr").read_text()
     )
     directory = tmp_path / ("rebuilt" if native else "candidate")
+    if not native:
+        _stage_canonical_build_inputs(tmp_path)
     steps = (job if native else _workflow("ci.yml")["jobs"]["dependency-audit"])["steps"]
     name = (
         "Audit native build dependencies strictly"
@@ -1171,6 +1182,50 @@ def test_docs_job_checks_console_api_output_and_core_dependency_isolation(
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("quickstarts", [False, True])
+def test_docs_job_rejects_console_display_state_from_another_page(
+    documentation_job_inputs, bash_executable, quickstarts
+):
+    if quickstarts:
+        first = documentation_job_inputs / "README.md"
+        second = documentation_job_inputs / "docs/getting-started/quickstart.md"
+        original = first.read_text()
+        first.write_text(
+            original.replace(
+                "\n## Model Families", "\n```pycon\n>>> 42\n42\n```\n\n## Model Families", 1
+            )
+        )
+    else:
+        first = documentation_job_inputs / "docs/getting-started/console-1.md"
+        second = documentation_job_inputs / "docs/getting-started/console-2.md"
+        first.write_text("```pycon\n>>> 42\n42\n```\n")
+    original = second.read_text() if second.exists() else ""
+    second.write_text(original + "\n```pycon\n>>> _\n42\n```\n")
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    (documentation_job_inputs / "console-page-leak.stdout").write_text(result.stdout)
+    (documentation_job_inputs / "console-page-leak.stderr").write_text(result.stderr)
+    assert result.returncode != 0, "a new page inherited another page's displayed value"
+    assert "NameError" in result.stdout + result.stderr
+    second.write_text(original + "\n```pycon\n>>> 42\n42\n```\n```pycon\n>>> _\n42\n```\n")
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_console_execution_restores_process_display_state_even_after_failure(
+    monkeypatch, preexisting
+):
+    if preexisting:
+        monkeypatch.setattr(builtins, "_", 99, raising=False)
+    else:
+        monkeypatch.delattr(builtins, "_", raising=False)
+    readme_smoke.execute_blocks([(">>> 42\n42\n", True)], {}, filename="first-page.md")
+    assert getattr(builtins, "_", None) == (99 if preexisting else None)
+    with pytest.raises(RuntimeError, match="doctest failed"):
+        readme_smoke.execute_blocks([(">>> 42\n41\n", True)], {}, filename="failed-page.md")
+    assert getattr(builtins, "_", None) == (99 if preexisting else None)
+
+
 @pytest.mark.parametrize("document", ["README.md", "docs/getting-started/console-flags.md"])
 def test_console_annotations_do_not_inherit_flags_from_plain_code(
     documentation_job_inputs, bash_executable, document
@@ -1490,6 +1545,7 @@ def test_build_audit_survives_a_runtime_artifact_install_failure(
     candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
 ):
     _copy_audit_inputs(candidate_dir, tmp_path)
+    _stage_canonical_build_inputs(tmp_path)
     wheel = next((tmp_path / "candidate/dist").glob("*.whl"))
     wheel.write_bytes(b"corrupted artifact download")
     environment = {**os.environ, "UV_PYTHON": sys.executable}
@@ -1516,7 +1572,7 @@ def test_build_audit_survives_a_runtime_artifact_install_failure(
     report = json.loads((reports / "build.json").read_text())
     assert report["dependencies"]
     assert (reports / "build.status").read_text().strip() == "0"
-    (tmp_path / "candidate/build-sdist-hook-requirements.txt").unlink()
+    (tmp_path / "canonical-inputs/candidate/build-sdist-hook-requirements.txt").unlink()
     result = subprocess.run(
         [bash_executable, "-e", "-c", command],
         cwd=tmp_path,
@@ -1540,14 +1596,15 @@ def _copy_installed_inputs(candidate_dir, directory):
         shutil.copytree(ROOT / name, directory / name)
 
 
-def test_native_artifact_checks_survive_a_broken_contributor_dependency(
-    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
-):
-    _copy_installed_inputs(candidate_dir, tmp_path)
-    shutil.copytree(ROOT / "src", tmp_path / "src")
+def _copy_source_and_installed_inputs(candidate_dir, directory):
+    _copy_installed_inputs(candidate_dir, directory)
+    shutil.copytree(ROOT / "src", directory / "src")
     for name in ("pyproject.toml", "uv.lock", "LICENSE", "SECURITY.md", "CHANGELOG.md"):
-        shutil.copy2(ROOT / name, tmp_path / name)
-    project = tmp_path / "pyproject.toml"
+        shutil.copy2(ROOT / name, directory / name)
+
+
+def _break_contributor_environment(directory):
+    project = directory / "pyproject.toml"
     metadata = project.read_text()
     project.write_text(
         metadata.replace(
@@ -1556,17 +1613,83 @@ def test_native_artifact_checks_survive_a_broken_contributor_dependency(
             1,
         )
     )
-    settings = {**os.environ, "UV_PYTHON": sys.executable, "UV_NO_SYNC": "0"}
+    settings = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "UV_NO_SYNC": "0",
+        "GITHUB_ENV": str(directory / "github-environment"),
+    }
     sync = subprocess.run(
         ["uv", "sync", "--locked", "--dev", "--python", sys.executable],
-        cwd=tmp_path,
+        cwd=directory,
         env={**settings, "UV_OFFLINE": "1"},
         capture_output=True,
         text=True,
     )
     assert sync.returncode != 0
-    (tmp_path / "failed-development.stdout").write_text(sync.stdout)
-    (tmp_path / "failed-development.stderr").write_text(sync.stderr)
+    (directory / "failed-development.stdout").write_text(sync.stdout)
+    (directory / "failed-development.stderr").write_text(sync.stderr)
+    return settings
+
+
+def test_canonical_audits_survive_a_broken_contributor_dependency(
+    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
+):
+    _copy_source_and_installed_inputs(candidate_dir, tmp_path)
+    settings = _break_contributor_environment(tmp_path)
+    interpreter = subprocess.check_output(["uv", "python", "find", "3.12"], text=True).strip()
+    settings["UV_PYTHON"] = interpreter
+    jobs = _workflow("ci.yml")["jobs"]
+    commands = [
+        next(step["run"] for step in jobs["build-candidate"]["steps"] if step.get("name") == name)
+        for name in ("Install build checks", "Build candidate", "Verify package metadata")
+    ]
+    for index, command in enumerate(commands):
+        command = command.replace("${{ steps.setup-python.outputs.python-path }}", interpreter)
+        result = subprocess.run(
+            [bash_executable, "-e", "-c", command],
+            cwd=tmp_path,
+            env=settings,
+            capture_output=True,
+            text=True,
+        )
+        (tmp_path / f"canonical-{index}.stdout").write_text(result.stdout)
+        (tmp_path / f"canonical-{index}.stderr").write_text(result.stderr)
+        assert result.returncode == 0, result.stdout + result.stderr
+    _stage_canonical_build_inputs(tmp_path)
+    for name in (
+        "Audit metadata checker dependencies strictly",
+        "Audit canonical build dependencies strictly",
+        "Audit default runtime dependencies strictly",
+        "Audit supported minimum dependencies",
+    ):
+        command = next(
+            step["run"] for step in jobs["dependency-audit"]["steps"] if step.get("name") == name
+        )
+        result = subprocess.run(
+            [bash_executable, "-e", "-c", command],
+            cwd=tmp_path,
+            env=settings,
+            capture_output=True,
+            text=True,
+        )
+        label = name.lower().replace(" ", "-")
+        (tmp_path / f"{label}.stdout").write_text(result.stdout)
+        (tmp_path / f"{label}.stderr").write_text(result.stderr)
+        assert result.returncode == 0, result.stdout + result.stderr
+    for profile in ("build-checks", "build", "build-sdist", "runtime", "minimum"):
+        report = json.loads((tmp_path / f"audit-reports/{profile}.json").read_text())
+        assert report["dependencies"]
+        assert all(
+            not item["vulns"] and not item.get("skip_reason") for item in report["dependencies"]
+        )
+
+
+def test_native_artifact_checks_survive_a_broken_contributor_dependency(
+    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
+):
+    _copy_source_and_installed_inputs(candidate_dir, tmp_path)
+    settings = _break_contributor_environment(tmp_path)
     steps = _workflow("ci.yml")["jobs"]["stable-platform"]["steps"]
     for name in [
         "Rebuild wheel",

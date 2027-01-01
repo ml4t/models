@@ -25,5 +25,7 @@ CLAUDE.md
 /.audit-base/
 /audit-reports/
 /candidate/
+/.candidate-tools/
+/canonical-inputs/
 /rebuilt/
 /readme-blocks.json
