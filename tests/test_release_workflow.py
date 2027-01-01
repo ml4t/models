@@ -344,14 +344,31 @@ def test_ci_matrix_executes_the_required_cadence(
 
 @pytest.fixture(scope="module")
 def pinned_ci_policy() -> Path:
-    path = Path(os.environ.get("ML4T_CI_POLICY_SCRIPT", ROOT / ".ci-policy/scripts/ci_policy.py"))
+    return _pinned_script(
+        "ML4T_CI_POLICY_SCRIPT",
+        ".ci-policy/scripts/ci_policy.py",
+        "74da30d6a8deb7d1a3b433ebe190f46cdcdea2282b3ea603d5ce7a7bedd4b4ab",
+    )
+
+
+@pytest.fixture(scope="module")
+def pinned_dependency_audit() -> Path:
+    return _pinned_script(
+        "ML4T_DEPENDENCY_AUDIT_SCRIPT",
+        ".audit-policy/scripts/dependency_audit.py",
+        "97c4a7fb49982eb95617e346cd1ba60c59d0aa892e15da3e724e69a51e20d1c5",
+    )
+
+
+def _pinned_script(variable, relative, digest) -> Path:
+    path = Path(os.environ.get(variable, ROOT / relative))
     if not path.is_file():
-        if os.environ.get("ML4T_CI_POLICY_SCRIPT"):
+        if os.environ.get(variable):
             pytest.fail("The workflow must check out the pinned ecosystem gate before source tests")
-        pytest.skip("Set ML4T_CI_POLICY_SCRIPT to ecosystem scripts/ci_policy.py at 19a3576")
-    assert hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest() == (
-        "74da30d6a8deb7d1a3b433ebe190f46cdcdea2282b3ea603d5ce7a7bedd4b4ab"
-    ), "The full CLI regression requires the production gate revision"
+        pytest.skip(f"Set {variable} to the immutable ecosystem {relative}")
+    assert hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest() == digest, (
+        "The full CLI regression requires the production policy revision"
+    )
     return path
 
 
@@ -492,7 +509,7 @@ def _run_documentation_job(directory, bash_executable):
             **os.environ,
             "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
             "PYTHONPATH": str(ROOT),
-            "UV_PROJECT_ENVIRONMENT": str(ROOT / ".venv"),
+            "UV_PROJECT_ENVIRONMENT": sys.prefix,
             "UV_NO_SYNC": "1",
         },
         capture_output=True,
@@ -630,16 +647,30 @@ def test_readme_smoke_compiles_follow_on_future_imports_as_separate_blocks(
     readme_smoke.run(path, __version__)
 
 
-def test_docs_job_rejects_a_readme_dependency_available_only_in_docs(
-    documentation_job_inputs, bash_executable
+@pytest.mark.parametrize("document", ["README.md", "docs/getting-started/quickstart.md"])
+def test_docs_job_rejects_a_base_example_dependency_available_only_in_docs(
+    documentation_job_inputs, bash_executable, document
 ):
-    path = documentation_job_inputs / "README.md"
+    path = documentation_job_inputs / document
     original = path.read_text()
     path.write_text(original.replace("```python\n", "```python\nimport yaml\n", 1))
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "No module named 'yaml'" in result.stdout + result.stderr
     path.write_text(original)
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_docs_job_executes_the_site_quickstart_without_readme_namespace_leaks(
+    documentation_job_inputs, bash_executable
+):
+    path = documentation_job_inputs / "docs/getting-started/quickstart.md"
+    path.write_text(
+        path.read_text().replace(
+            "```python\n", "```python\nassert 'pipeline' not in globals()\n", 1
+        )
+    )
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -876,3 +907,142 @@ def test_later_audit_preserves_the_setup_failure_that_blocked_an_earlier_profile
     assert int((reports / "runtime-scanner-setup.status").read_text()) != 0
     assert (reports / "runtime-scanner-setup.stderr").read_text()
     assert (reports / "build-scanner-setup.status").read_text().strip() == "0"
+
+
+@pytest.mark.parametrize("profile", ["runtime", "minimum"])
+@pytest.mark.parametrize("failure", ["interpreter", "index"])
+def test_runtime_resolution_failure_retains_its_profile_diagnostics(
+    candidate_dir, tmp_path, bash_executable, profile, failure
+):
+    _copy_audit_inputs(candidate_dir, tmp_path)
+    interpreter = subprocess.check_output(["uv", "python", "find", "3.12"], text=True).strip()
+    environment = {**os.environ, "UV_PYTHON": interpreter}
+    if failure == "interpreter":
+        environment["UV_PYTHON"] = str(tmp_path / "missing-interpreter")
+    else:
+        environment.update(
+            UV_DEFAULT_INDEX="http://127.0.0.1:1/simple", UV_HTTP_RETRIES="0", UV_HTTP_TIMEOUT="1"
+        )
+    result = _run_runtime_audit(tmp_path, bash_executable, profile, environment)
+    assert result.returncode != 0, result.stdout + result.stderr
+    report = tmp_path / "audit-reports" / f"{profile}-resolution"
+    assert int(report.with_suffix(".status").read_text()) != 0
+    assert report.with_suffix(".stderr").read_text()
+
+
+def _copy_audit_inputs(candidate_dir, directory):
+    shutil.copytree(candidate_dir, directory / "candidate")
+    (directory / "audit-reports").mkdir()
+    scripts = directory / "scripts/ci"
+    scripts.mkdir(parents=True)
+    for name in ("dependency_audit.sh", "candidate.py"):
+        shutil.copy2(ROOT / "scripts/ci" / name, scripts / name)
+
+
+def _run_runtime_audit(directory, bash_executable, profile, environment):
+    names = {
+        "runtime": "Audit default runtime and build dependencies strictly",
+        "minimum": "Audit supported minimum dependencies",
+    }
+    command = next(
+        step["run"]
+        for step in _workflow("ci.yml")["jobs"]["dependency-audit"]["steps"]
+        if step.get("name") == names[profile]
+    )
+    command = command.replace(
+        "${{ steps.setup-python.outputs.python-path }}", environment["UV_PYTHON"]
+    )
+    return subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=directory,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_minimum_audit_excludes_test_and_scanner_dependencies(
+    candidate_dir, tmp_path, bash_executable
+):
+    _copy_audit_inputs(candidate_dir, tmp_path)
+    interpreter = subprocess.check_output(["uv", "python", "find", "3.12"], text=True).strip()
+    result = _run_runtime_audit(
+        tmp_path, bash_executable, "minimum", {**os.environ, "UV_PYTHON": interpreter}
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    requirements = (tmp_path / "audit-reports/minimum-requirements.txt").read_text()
+    assert "pytest==" not in requirements
+    assert "pip-audit==" not in requirements
+    for requirement in ("numpy==1.26.0", "torch==2.13.0", "polars==1.0.0", "ml4t-specs==0.2.0"):
+        assert requirement in requirements
+    report = json.loads((tmp_path / "audit-reports/minimum.json").read_text())
+    assert report["dependencies"]
+    assert all(not item.get("skip_reason") and not item["vulns"] for item in report["dependencies"])
+
+
+def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_findings(
+    tmp_path, bash_executable, pinned_dependency_audit
+):
+    from scripts.ci import candidate
+
+    scripts = tmp_path / "scripts/ci"
+    scripts.mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts/ci/dependency_audit.sh", scripts / "dependency_audit.sh")
+    policy = tmp_path / ".audit-policy/scripts"
+    policy.mkdir(parents=True)
+    shutil.copy2(pinned_dependency_audit, policy / "dependency_audit.py")
+    environment = tmp_path / "runtime"
+    subprocess.run(["uv", "venv", str(environment), "--python", sys.executable], check=True)
+    subprocess.run(
+        ["uv", "pip", "install", "--python", str(environment), "numpy<2.6", "Jinja2==3.1.5"],
+        check=True,
+    )
+    reports = tmp_path / "audit-reports"
+    candidate.freeze_requirements(reports / "runtime-all-requirements.txt", str(environment))
+    core = tmp_path / "core"
+    subprocess.run(["uv", "venv", str(core), "--python", sys.executable], check=True)
+    subprocess.run(["uv", "pip", "install", "--python", str(core), "numpy<2.6"], check=True)
+    candidate.freeze_requirements(reports / "runtime-core-requirements.txt", str(core))
+    baseline = tmp_path / ".audit-base/pyproject.toml"
+    baseline.parent.mkdir()
+    metadata = (
+        '[project]\nname="ml4t-models"\nversion="0.0.0"\ndependencies=["numpy<2.6"]\n'
+        '[project.optional-dependencies]\nall=["Jinja2==3.1.5"]\n'
+        '[build-system]\nrequires=[]\nbuild-backend="unavailable_backend_must_not_execute"\n'
+    )
+    baseline.write_text(metadata)
+    job = _workflow("ci.yml")["jobs"]["stable-platform"]
+    command = "\n".join(
+        step["run"]
+        for step in job["steps"]
+        if step.get("name")
+        in {"Audit installed runtime dependencies strictly", "Audit installed optional runtime"}
+    )
+    env = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "BASE_SHA": "a" * 40,
+        "GITHUB_EVENT_NAME": "pull_request",
+        "RELEASE_VERSION": "",
+    }
+
+    def audit(expected):
+        result = subprocess.run(
+            [bash_executable, "-e", "-c", command],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == expected, result.stdout + result.stderr
+
+    audit(0)
+    decision = (reports / "runtime-all-decision.jsonl").read_text()
+    assert "report: existing optional finding" in decision
+    assert '"package": "jinja2"' in decision
+    baseline.write_text(metadata.replace("3.1.5", "3.1.6"))
+    audit(1)
+    assert "block: new finding" in (reports / "runtime-all-decision.jsonl").read_text()
+    baseline.write_text(metadata)
+    env["RELEASE_VERSION"] = "0.1.6"
+    audit(1)

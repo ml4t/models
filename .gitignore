@@ -20,3 +20,10 @@ CLAUDE.md
 .claude/
 .codex/
 .workspace/
+/.ci-policy/
+/.audit-policy/
+/.audit-base/
+/audit-reports/
+/candidate/
+/rebuilt/
+/readme-blocks.json

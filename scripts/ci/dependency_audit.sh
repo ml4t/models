@@ -2,9 +2,25 @@
 set -euo pipefail
 
 mkdir -p audit-reports
+record_resolution() {
+  local profile=$1 status=0
+  shift
+  "$@" > "audit-reports/$profile-resolution.stdout" \
+    2> "audit-reports/$profile-resolution.stderr" || status=$?
+  printf '%s\n' "$status" > "audit-reports/$profile-resolution.status"
+  cat "audit-reports/$profile-resolution.stdout"
+  cat "audit-reports/$profile-resolution.stderr" >&2
+  [[ "$status" == 0 ]] || return 2
+}
+
+if [[ "${1:-}" == --resolve ]]; then
+  record_resolution "$2" "${@:3}"
+  exit 0
+fi
+
 scanner="$PWD/.venv-audit-scanner"
 setup_profile=contributor
-if [[ "${1:-}" == --strict ]]; then setup_profile=$2; fi
+if [[ "${1:-}" == --strict || "${1:-}" == --optional ]]; then setup_profile=$2; fi
 setup_scanner() {
   if [[ ! -d "$scanner" ]]; then
     uv venv "$scanner" --python "$UV_PYTHON" || return "$?"
@@ -41,29 +57,49 @@ if [[ -z "$RELEASE_VERSION" && ( "$GITHUB_EVENT_NAME" == pull_request || \
   [[ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]
 fi
 
-resolve() {
-  local profile=$1 project=$2 status=0
-  {
-    uv sync --project "$project" --locked --dev --extra docs --no-install-project --python "$UV_PYTHON" &&
-      uv pip freeze --python "$project/.venv" --exclude ml4t-models > "audit-reports/$profile-requirements.txt"
-  } > "audit-reports/$profile-resolution.stdout" 2> "audit-reports/$profile-resolution.stderr" || status=$?
-  printf '%s\n' "$status" > "audit-reports/$profile-resolution.status"
-  [[ "$status" == 0 ]] || return 2
+resolve_contributor() {
+  local profile=$1 project=$2
+  uv sync --project "$project" --locked --dev --extra docs --no-install-project \
+    --python "$UV_PYTHON" || return "$?"
+  uv pip freeze --python "$project/.venv" --exclude ml4t-models > "audit-reports/$profile-requirements.txt"
 }
 
-resolve candidate .
+resolve() {
+  local profile=$1 project=$2
+  if [[ "$profile" == runtime-all-base ]]; then
+    record_resolution "$profile" uv pip compile "$project/pyproject.toml" --extra all \
+      --no-build --python "$UV_PYTHON" --no-annotate --no-header \
+      --output-file "audit-reports/$profile-requirements.txt"
+  else
+    record_resolution "$profile" resolve_contributor "$profile" "$project"
+  fi
+}
+
+candidate_profile=candidate
+base_profile=base
+decision=decision
+if [[ "${1:-}" == --optional ]]; then
+  [[ "$2" == runtime-all ]]
+  candidate_profile="$2-candidate"
+  base_profile="$2-base"
+  decision="$2-decision"
+  : > "audit-reports/$candidate_profile.json"
+  record_resolution "$candidate_profile" cp "$3" "audit-reports/$candidate_profile-requirements.txt"
+else
+  resolve candidate .
+fi
 candidate_status=0
-scan candidate audit-reports/candidate-requirements.txt || candidate_status=$?
+scan "$candidate_profile" "audit-reports/$candidate_profile-requirements.txt" || candidate_status=$?
 if [[ -n "$RELEASE_VERSION" || "$GITHUB_EVENT_NAME" != pull_request && "$GITHUB_EVENT_NAME" != push || \
       "$GITHUB_EVENT_NAME" == push && "${BASE_SHA:-}" == 0000000000000000000000000000000000000000 ]]; then
   test "$candidate_status" = 0
 else
-  resolve base .audit-base
+  resolve "$base_profile" .audit-base
   base_status=0
-  scan base audit-reports/base-requirements.txt || base_status=$?
+  scan "$base_profile" "audit-reports/$base_profile-requirements.txt" || base_status=$?
   test "$candidate_status" -le 1
   test "$base_status" -le 1
-  python .ci-policy/scripts/dependency_audit.py --scope models/contributor \
-    --candidate audit-reports/candidate.json --baseline audit-reports/base.json \
-    > audit-reports/decision.jsonl
+  python .audit-policy/scripts/dependency_audit.py --scope models/contributor \
+    --candidate "audit-reports/$candidate_profile.json" --baseline "audit-reports/$base_profile.json" \
+    > "audit-reports/$decision.jsonl"
 fi

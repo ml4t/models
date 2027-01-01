@@ -26,14 +26,6 @@ from scripts.ci import (
 )
 
 
-@pytest.fixture(scope="module")
-def candidate_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    directory = tmp_path_factory.mktemp("candidate")
-    subprocess.run(["uv", "build", "--out-dir", str(directory / "dist")], check=True)
-    candidate.create(directory, commit_sha="a" * 40, git_tree="b" * 40)
-    return directory
-
-
 def test_candidate_manifest_binds_artifacts_to_source_identity(candidate_dir: Path) -> None:
     candidate.verify(
         candidate_dir,

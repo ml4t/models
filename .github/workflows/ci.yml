@@ -164,9 +164,17 @@ jobs:
           path: .ci-policy
           persist-credentials: false
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 611285d05560e90341d069ffaf377f20b897395d # decision 0021, advisory consistency repair
+          path: .audit-policy
+          persist-credentials: false
+
       - name: Measure coverage
         env:
           ML4T_CI_POLICY_SCRIPT: .ci-policy/scripts/ci_policy.py
+          ML4T_DEPENDENCY_AUDIT_SCRIPT: .audit-policy/scripts/dependency_audit.py
         run: uv run pytest tests/ -q --cov-report=json:coverage.json
 
       - name: Enforce coverage thresholds
@@ -319,9 +327,17 @@ jobs:
           path: .ci-policy
           persist-credentials: false
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 611285d05560e90341d069ffaf377f20b897395d # decision 0021, advisory consistency repair
+          path: .audit-policy
+          persist-credentials: false
+
       - name: Run source tests
         env:
           ML4T_CI_POLICY_SCRIPT: .ci-policy/scripts/ci_policy.py
+          ML4T_DEPENDENCY_AUDIT_SCRIPT: .audit-policy/scripts/dependency_audit.py
         run: uv run pytest tests/ -q --tb=short
 
       - name: Run type check
@@ -346,29 +362,16 @@ jobs:
           --require-byte-identical
 
       - name: Test installed candidate
+        shell: bash
         run: >-
+          bash scripts/ci/dependency_audit.sh --resolve installed
           python scripts/ci/test_wheel.py candidate
           --python-version "${{ steps.setup-python.outputs.python-path }}"
           --mode full --audit-dir audit-reports
 
       - name: Audit installed runtime dependencies strictly
         shell: bash
-        run: |
-          status=0
-          for profile in runtime-core runtime-all; do
-            result=0
-            bash scripts/ci/dependency_audit.sh --strict "$profile" \
-              "audit-reports/${profile}-requirements.txt" || result=$?
-            if [[ "$result" != 0 ]]; then status=1; fi
-          done
-          exit "$status"
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ml4t/ecosystem
-          ref: 611285d05560e90341d069ffaf377f20b897395d # decision 0021, advisory consistency repair
-          path: .ci-policy
-          persist-credentials: false
+        run: bash scripts/ci/dependency_audit.sh --strict runtime-core audit-reports/runtime-core-requirements.txt
 
       - name: Select trusted contributor baseline
         id: audit-base
@@ -389,6 +392,15 @@ jobs:
           ref: ${{ steps.audit-base.outputs.sha }}
           path: .audit-base
           persist-credentials: false
+
+      - name: Audit installed optional runtime
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          BASE_SHA: ${{ steps.audit-base.outputs.sha }}
+        run: bash scripts/ci/dependency_audit.sh --optional runtime-all audit-reports/runtime-all-requirements.txt
 
       - name: Audit current contributor environment
         if: ${{ !cancelled() }}
@@ -438,11 +450,13 @@ jobs:
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: |
-          mkdir -p audit-reports
-          wheel="$(find candidate/dist -name '*.whl' -print -quit)"
-          uv venv .audit-runtime --python "$UV_PYTHON"
-          uv pip install --python .audit-runtime/bin/python "$wheel"
-          uv pip freeze --python .audit-runtime/bin/python --exclude ml4t-models > audit-reports/runtime-requirements.txt
+          bash scripts/ci/dependency_audit.sh --resolve runtime bash -e -c '
+            wheel="$(find candidate/dist -name "*.whl" -print -quit)"
+            uv venv .audit-runtime --python "$UV_PYTHON"
+            uv pip install --python .audit-runtime "$wheel"
+            python scripts/ci/candidate.py inventory audit-reports/runtime-requirements.txt \
+              --python .audit-runtime --exclude-project
+          '
           cp candidate/build-requirements.txt audit-reports/build-requirements.txt
           status=0
           for profile in runtime build; do
@@ -458,18 +472,14 @@ jobs:
         env:
           UV_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: |
-          wheel="$(find candidate/dist -name '*.whl' -print -quit)"
-          uv venv .audit-minimum --python "${{ steps.setup-python.outputs.python-path }}"
-          uv pip install --python .audit-minimum/bin/python \
-            "${wheel}[all]" \
-            'numpy==1.26.0' \
-            'torch==2.13.0' \
-            'polars==1.0.0' \
-            'ml4t-specs==0.2.0' \
-            'pytest==9.0.3' \
-            'setuptools>=83.0.0' \
-            pip-audit
-          uv pip freeze --python .audit-minimum/bin/python --exclude ml4t-models > audit-reports/minimum-requirements.txt
+          bash scripts/ci/dependency_audit.sh --resolve minimum bash -e -c '
+            wheel="$(find candidate/dist -name "*.whl" -print -quit)"
+            uv venv .audit-minimum --python "$UV_PYTHON"
+            uv pip install --python .audit-minimum "${wheel}[all]" \
+              "numpy==1.26.0" "torch==2.13.0" "polars==1.0.0" "ml4t-specs==0.2.0"
+            python scripts/ci/candidate.py inventory audit-reports/minimum-requirements.txt \
+              --python .audit-minimum --exclude-project
+          '
           bash scripts/ci/dependency_audit.sh --strict minimum audit-reports/minimum-requirements.txt
 
       - name: Retain raw dependency reports and decisions
@@ -516,7 +526,9 @@ jobs:
           --expected-commit "${{ github.sha }}"
 
       - name: Test installed core candidate
+        shell: bash
         run: >-
+          bash scripts/ci/dependency_audit.sh --resolve installed-core
           python scripts/ci/test_wheel.py candidate
           --python-version "${{ steps.setup-python.outputs.python-path }}"
           --mode core --audit-dir audit-reports
@@ -563,9 +575,11 @@ jobs:
 
       - name: Install candidate
         run: |
-          wheel="$(find candidate/dist -name '*.whl' -print -quit)"
-          uv venv .mps-venv --python "${{ steps.setup-python.outputs.python-path }}"
-          uv pip install --python .mps-venv/bin/python "${wheel}[all]"
+          bash scripts/ci/dependency_audit.sh --resolve runtime bash -e -c '
+            wheel="$(find candidate/dist -name "*.whl" -print -quit)"
+            uv venv .mps-venv --python "$1"
+            uv pip install --python .mps-venv "${wheel}[all]"
+          ' resolve "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Audit installed hardware runtime strictly
         env:
@@ -636,9 +650,11 @@ jobs:
 
       - name: Install candidate
         run: |
-          wheel="$(find candidate/dist -name '*.whl' -print -quit)"
-          uv venv .cuda-venv --python "${{ steps.setup-python.outputs.python-path }}"
-          uv pip install --python .cuda-venv/bin/python "${wheel}[all]"
+          bash scripts/ci/dependency_audit.sh --resolve runtime bash -e -c '
+            wheel="$(find candidate/dist -name "*.whl" -print -quit)"
+            uv venv .cuda-venv --python "$1"
+            uv pip install --python .cuda-venv "${wheel}[all]"
+          ' resolve "${{ steps.setup-python.outputs.python-path }}"
 
       - name: Audit installed hardware runtime strictly
         env:

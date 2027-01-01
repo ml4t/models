@@ -102,7 +102,7 @@ def extract_quick_start(source: str, *, config_file: Path = CONFIG) -> list[str]
     return parser.blocks
 
 
-def execute(blocks: list[str], expected_version: str) -> None:
+def execute(blocks: list[str], expected_version: str, *, filename: str = "README.md") -> None:
     import numpy as np
 
     import ml4t.models as models
@@ -114,20 +114,21 @@ def execute(blocks: list[str], expected_version: str) -> None:
     np.random.seed(0)
     namespace = {"__name__": "__main__"}
     for source in blocks:
-        exec(compile(source, "README.md", "exec", dont_inherit=True), namespace)
+        exec(compile(source, filename, "exec", dont_inherit=True), namespace)
 
 
 def run(readme: Path, expected_version: str) -> None:
     blocks = extract_quick_start(
         readme.read_text(encoding="utf-8"), config_file=readme.parent / "mkdocs.yml"
     )
-    execute(blocks, expected_version)
+    execute(blocks, expected_version, filename=str(readme))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--expected-version")
     parser.add_argument("--readme", type=Path, default=Path(__file__).parents[2] / "README.md")
+    parser.add_argument("--quickstart", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--write-blocks", type=Path)
     mode.add_argument("--blocks", type=Path)
@@ -138,12 +139,32 @@ def main() -> None:
         blocks = extract_quick_start(
             args.readme.read_text(encoding="utf-8"), config_file=args.readme.parent / "mkdocs.yml"
         )
+        quickstart = args.quickstart or args.readme.parent / "docs/getting-started/quickstart.md"
+        site_blocks = extract_python_blocks(
+            quickstart.read_text(encoding="utf-8"), config_file=args.readme.parent / "mkdocs.yml"
+        )
+        if not site_blocks:
+            raise ValueError("Site Quickstart has no Python example")
         args.write_blocks.write_text(
-            json.dumps({"version": version("ml4t-models"), "blocks": blocks}), encoding="utf-8"
+            json.dumps(
+                {
+                    "version": version("ml4t-models"),
+                    "examples": [
+                        {"path": str(args.readme), "blocks": blocks},
+                        {"path": str(quickstart), "blocks": site_blocks},
+                    ],
+                }
+            ),
+            encoding="utf-8",
         )
     elif args.blocks:
         payload = json.loads(args.blocks.read_text(encoding="utf-8"))
-        execute(payload["blocks"], args.expected_version or payload["version"])
+        for example in payload["examples"]:
+            execute(
+                example["blocks"],
+                args.expected_version or payload["version"],
+                filename=example["path"],
+            )
     else:
         if args.expected_version is None:
             parser.error("--expected-version is required when executing the README directly")
