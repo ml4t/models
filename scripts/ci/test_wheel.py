@@ -147,7 +147,7 @@ def _check_consumer_types(python: Path, consumer: Path, root: Path) -> None:
         raise RuntimeError("installed-wheel consumer type check did not reject an invalid use")
 
 
-def _inventory(python: Path, destination: Path) -> None:
+def _inventory(python: Path, destination: Path, *, include: tuple[str, ...] = ()) -> None:
     _run(
         [
             sys.executable,
@@ -157,6 +157,7 @@ def _inventory(python: Path, destination: Path) -> None:
             "--python",
             str(python),
             "--exclude-project",
+            *(argument for requirement in include for argument in ("--include", requirement)),
         ]
     )
 
@@ -257,6 +258,7 @@ def _test_profile(
         except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
             quickstart_failure = error
             print(f"core quickstart failed: {error}", file=sys.stderr)
+    tools = ["pytest>=9.0.3", *(["pytest-cov>=5.0.0"] if mode == "full" else []), "ty>=0.0.32"]
     _run(
         [
             "uv",
@@ -265,9 +267,7 @@ def _test_profile(
             "--python",
             str(python),
             *(["--constraint", str(runtime_inventory)] if inventory_failure is None else []),
-            "pytest>=9.0.3",
-            *(["pytest-cov>=5.0.0"] if mode == "full" else []),
-            "ty>=0.0.32",
+            *tools,
             *([f"{wheel}[docs]"] if mode == "full" else []),
         ]
     )
@@ -282,8 +282,11 @@ def _test_profile(
             )
         if audit_dir is not None:
             tooling = audit_dir / "tooling" / f"test-tools-{extra}-requirements.txt"
-            tooling.parent.mkdir(parents=True, exist_ok=True)
-            tooling.write_text("\n".join(sorted(after - before)) + "\n", encoding="utf-8")
+            _inventory(
+                python,
+                tooling,
+                include=(*tools, *(["ml4t-models[docs]"] if mode == "full" else [])),
+            )
     except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
         inventory_failure = inventory_failure or error
         print(f"{mode} test environment inventory failed: {error}", file=sys.stderr)

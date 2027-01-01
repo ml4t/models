@@ -56,15 +56,16 @@ trusted_python() (
   trusted_uv run --no-project --python "$scanner" python -I "$@"
 )
 
-scanner="$PWD/.venv-audit-scanner"
+scanner_root=""
+trap 'if [[ -n "$scanner_root" ]]; then rm -rf -- "$scanner_root"; fi' EXIT
 setup_profile=contributor
 if [[ "${1:-}" == --strict || "${1:-}" == --optional ]]; then setup_profile=$2; fi
 if [[ "${1:-}" == --build ]]; then setup_profile=build; fi
 if [[ "${1:-}" == --test-tools ]]; then setup_profile=test-tools; fi
 setup_scanner() {
-  if [[ ! -d "$scanner" ]]; then
-    trusted_uv venv "$scanner" --python "$UV_PYTHON" || return "$?"
-  fi
+  scanner_root="$(new_audit_directory)" || return "$?"
+  scanner="$scanner_root/scanner"
+  trusted_uv venv "$scanner" --python "$UV_PYTHON" || return "$?"
   trusted_uv pip install --python "$scanner" --default-index https://pypi.org/simple pip-audit
 }
 setup_status=0

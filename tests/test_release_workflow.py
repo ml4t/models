@@ -2560,6 +2560,132 @@ def test_installed_renderer_dependencies_cannot_escape_strict_auditing(
         assert (tmp_path / "audit-reports/test-tools-core.status").read_text().strip() == "0"
 
 
+def test_tooling_audit_includes_a_dependency_already_installed_by_optional_runtime(
+    tmp_path, bash_executable, pinned_dependency_audit
+):
+    _copy_source_and_installed_inputs(None, tmp_path)
+    project = tmp_path / "pyproject.toml"
+    metadata = project.read_text()
+    settings = {**os.environ, "UV_PYTHON": sys.executable}
+    for version, expected in (("3.1.5", 1), ("3.1.6", 0)):
+        project.write_text(metadata.replace("all = [", f'all = ["Jinja2=={version}",', 1))
+        subprocess.run(
+            [
+                sys.executable,
+                "scripts/ci/candidate.py",
+                "build",
+                "candidate",
+                "--python",
+                sys.executable,
+            ],
+            cwd=tmp_path,
+            env=settings,
+            check=True,
+        )
+        installed = subprocess.run(
+            [
+                sys.executable,
+                "scripts/ci/test_wheel.py",
+                "candidate",
+                "--python-version",
+                sys.executable,
+                "--mode",
+                "full",
+                "--audit-dir",
+                "audit-reports",
+            ],
+            cwd=tmp_path,
+            env=settings,
+            capture_output=True,
+            text=True,
+        )
+        (tmp_path / f"shared-runtime-{version}.stdout").write_text(installed.stdout)
+        (tmp_path / f"shared-runtime-{version}.stderr").write_text(installed.stderr)
+        assert installed.returncode == 0, installed.stdout + installed.stderr
+        runtime = (tmp_path / "audit-reports/runtime-all-requirements.txt").read_text()
+        assert f"jinja2=={version}" in runtime.lower()
+        audit = subprocess.run(
+            [
+                bash_executable,
+                "scripts/ci/dependency_audit.sh",
+                "--test-tools",
+                "audit-reports/tooling",
+                "full",
+            ],
+            cwd=tmp_path,
+            env=settings,
+            capture_output=True,
+            text=True,
+        )
+        (tmp_path / f"shared-tooling-audit-{version}.stdout").write_text(audit.stdout)
+        (tmp_path / f"shared-tooling-audit-{version}.stderr").write_text(audit.stderr)
+        assert audit.returncode == expected, (
+            "tooling shared an optional runtime dependency without a strict audit: "
+            + audit.stdout
+            + audit.stderr
+        )
+        report = json.loads((tmp_path / "audit-reports/test-tools-all.json").read_text())
+        dependency = next(item for item in report["dependencies"] if item["name"] == "jinja2")
+        assert dependency["version"] == version
+        assert bool(dependency["vulns"]) == bool(expected)
+
+
+def test_trusted_scanner_cannot_reuse_site_packages_left_in_the_checkout(
+    tmp_path, bash_executable, pinned_dependency_audit
+):
+    _copy_audit_inputs(None, tmp_path)
+    scanner = tmp_path / ".venv-audit-scanner"
+    subprocess.run(["uv", "venv", str(scanner), "--python", sys.executable], check=True)
+    subprocess.run(["uv", "pip", "install", "--python", str(scanner), "pip-audit"], check=True)
+    site = Path(
+        subprocess.check_output(
+            [
+                "uv",
+                "run",
+                "--no-project",
+                "--python",
+                str(scanner),
+                "python",
+                "-I",
+                "-c",
+                "import sysconfig; print(sysconfig.get_path('purelib'))",
+            ],
+            text=True,
+        ).strip()
+    )
+    marker = tmp_path / "checkout-scanner-executed"
+    injection = site / "checkout_probe.pth"
+    injection.write_text(f"import pathlib; pathlib.Path({str(marker)!r}).touch()\n")
+    requirements = tmp_path / "requirements.txt"
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    for requirement, expected in (("packaging==25.0", 0), ("Jinja2==3.1.5", 1)):
+        requirements.write_text(requirement + "\n")
+        result = subprocess.run(
+            [
+                bash_executable,
+                "scripts/ci/dependency_audit.sh",
+                "--strict",
+                "runtime",
+                str(requirements),
+            ],
+            cwd=tmp_path,
+            env={**os.environ, "UV_PYTHON": sys.executable, "RUNNER_TEMP": str(runner)},
+            capture_output=True,
+            text=True,
+        )
+        (tmp_path / f"checkout-scanner-{expected}.stdout").write_text(result.stdout)
+        (tmp_path / f"checkout-scanner-{expected}.stderr").write_text(result.stderr)
+        assert result.returncode == expected, result.stdout + result.stderr
+        assert (tmp_path / "audit-reports/runtime.status").read_text().strip() == str(expected)
+        report = json.loads((tmp_path / "audit-reports/runtime.json").read_text())
+        assert len(report["dependencies"]) == 1
+        assert bool(report["dependencies"][0]["vulns"]) == bool(expected)
+        assert not marker.exists(), "trusted audit executed checkout scanner site-packages"
+        assert not list(runner.iterdir()), "audit left its temporary scanner environment behind"
+        assert injection.is_file(), "audit modified preexisting checkout state"
+
+
 def test_develop_audit_baseline_stays_pinned_when_main_advances(tmp_path, bash_executable):
     remote = tmp_path / "remote"
     subprocess.run(["git", "init", "--quiet", "--initial-branch=main", str(remote)], check=True)

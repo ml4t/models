@@ -59,8 +59,63 @@ def validate_audit(report: Path, requirements: Path, policy: Path) -> bool:
     return bool(findings)
 
 
-def freeze_requirements(destination: Path, python: str, *, exclude_project: bool = False) -> None:
+def freeze_requirements(
+    destination: Path,
+    python: str,
+    *,
+    exclude_project: bool = False,
+    include: tuple[str, ...] = (),
+) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if include:
+        inventory = subprocess.check_output(
+            [
+                "uv",
+                "run",
+                "--no-project",
+                "--python",
+                python,
+                "python",
+                "-I",
+                "-c",
+                "from importlib.metadata import distribution\n"
+                "import sys\n"
+                "from packaging.requirements import Requirement\n"
+                "from packaging.utils import canonicalize_name\n"
+                "pending = [Requirement(value) for value in sys.argv[1:]]\n"
+                "visited, versions = set(), {}\n"
+                "while pending:\n"
+                "    requirement = pending.pop()\n"
+                "    name = canonicalize_name(requirement.name)\n"
+                "    key = (name, frozenset(requirement.extras))\n"
+                "    installed = distribution(name)\n"
+                "    if not requirement.specifier.contains(installed.version):\n"
+                "        raise ValueError(f'installed {name} does not satisfy {requirement}')\n"
+                "    if key in visited:\n"
+                "        continue\n"
+                "    visited.add(key)\n"
+                "    versions[name] = installed.version\n"
+                "    for value in installed.requires or []:\n"
+                "        dependency = Requirement(value)\n"
+                "        if dependency.marker is None or any(\n"
+                "            dependency.marker.evaluate({'extra': extra})\n"
+                "            for extra in {'', *requirement.extras}\n"
+                "        ):\n"
+                "            pending.append(dependency)\n"
+                "for name, version in sorted(versions.items()):\n"
+                "    print(f'{name}=={version}')\n",
+                *include,
+            ],
+            text=True,
+        )
+        if exclude_project:
+            inventory = "".join(
+                line
+                for line in inventory.splitlines(keepends=True)
+                if not line.startswith("ml4t-models==")
+            )
+        destination.write_text(inventory, encoding="utf-8")
+        return
     inventory = subprocess.check_output(
         [
             "uv",
@@ -354,6 +409,7 @@ def _parser() -> argparse.ArgumentParser:
     inventory_parser.add_argument("destination", type=Path)
     inventory_parser.add_argument("--python", required=True)
     inventory_parser.add_argument("--exclude-project", action="store_true")
+    inventory_parser.add_argument("--include", action="append", default=[])
 
     audit_parser = subparsers.add_parser("validate-audit")
     audit_parser.add_argument("report", type=Path)
@@ -383,7 +439,12 @@ def main() -> None:
     if args.command == "build":
         build(args.candidate_dir, args.python, wheel_only=args.wheel)
     elif args.command == "inventory":
-        freeze_requirements(args.destination, args.python, exclude_project=args.exclude_project)
+        freeze_requirements(
+            args.destination,
+            args.python,
+            exclude_project=args.exclude_project,
+            include=tuple(args.include),
+        )
     elif args.command == "validate-audit":
         try:
             sys.exit(int(validate_audit(args.report, args.requirements, args.policy)))
