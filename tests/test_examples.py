@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.ci.readme_smoke import extract_python_blocks
+from scripts.ci.readme_smoke import execute_blocks, extract_python_blocks
 
 EXAMPLES = (
     "latent_factor_pipeline.py",
@@ -29,6 +29,5 @@ def test_documented_quickstart_executes(capsys: pytest.CaptureFixture[str]) -> N
     sources = extract_python_blocks(content, config_file=root / "mkdocs.yml")
     assert sources, "Quickstart must contain an executable Python example"
     namespace = {"__name__": "__main__"}
-    for source in sources:
-        exec(compile(source, "quickstart.md", "exec", dont_inherit=True), namespace)
+    execute_blocks(sources, namespace, filename="quickstart.md")
     assert capsys.readouterr().out == "forecast shape: (2, 6)\n"

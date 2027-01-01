@@ -505,7 +505,8 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(
     )
     scripts = tmp_path / "scripts" / "ci"
     scripts.mkdir(parents=True)
-    shutil.copy2(ROOT / "scripts/ci/candidate.py", scripts / "candidate.py")
+    for name in ("candidate.py", "dependency_audit.sh"):
+        shutil.copy2(ROOT / "scripts/ci" / name, scripts / name)
     job = _workflow("ci.yml")["jobs"][job_name]
     step_name = "Rebuild wheel" if native else "Build candidate"
     command = next(step["run"] for step in job["steps"] if step.get("name") == step_name)
@@ -525,10 +526,7 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(
     assert len(list((directory / "dist").glob("*.whl"))) == 1
 
 
-@pytest.mark.parametrize("exact_pins", [False, True])
-def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(
-    tmp_path, bash_executable, exact_pins
-):
+def _build_phase_project(tmp_path, exact_pins):
     sdist_requirement = "typing-extensions==4.16.0" if exact_pins else "typing-extensions>=4.12"
     wheel_requirement = (
         "typing-extensions==4.12.2" if exact_pins else "typing-extensions>=4.12,<4.13"
@@ -559,6 +557,14 @@ def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(
     scripts.mkdir(parents=True)
     for name in ("candidate.py", "dependency_audit.sh"):
         shutil.copy2(ROOT / "scripts/ci" / name, scripts / name)
+
+
+@pytest.mark.parametrize("exact_pins", [False, True])
+def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(
+    tmp_path, bash_executable, exact_pins
+):
+    _build_phase_project(tmp_path, exact_pins)
+    scripts = tmp_path / "scripts/ci"
     result = subprocess.run(
         [sys.executable, str(scripts / "candidate.py"), "build", "candidate"],
         cwd=tmp_path,
@@ -593,6 +599,67 @@ def test_build_audit_keeps_versions_used_before_a_wheel_hook_downgrade(
         }
         assert dependencies["typing-extensions"] == versions[target]
         assert ("editables" in dependencies) == (target == "sdist")
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_build_backend_failure_preserves_actual_phase_inventories_and_audits(
+    tmp_path, bash_executable, native
+):
+    _build_phase_project(tmp_path, True)
+    hook = tmp_path / "hatch_build.py"
+    hook.write_text(
+        hook.read_text() + "        if self.target_name == 'wheel':\n"
+        "            raise RuntimeError('intentional wheel backend failure')\n"
+    )
+    job = _workflow("ci.yml")["jobs"]["stable-platform" if native else "build-candidate"]
+    name = "Rebuild wheel" if native else "Build candidate"
+    command = next(step["run"] for step in job["steps"] if step.get("name") == name)
+    command = command.replace("uv run python", shlex.quote(sys.executable)).replace(
+        "${{ steps.setup-python.outputs.python-path }}", sys.executable
+    )
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env={**os.environ, "UV_PYTHON": sys.executable},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "intentional wheel backend failure" in result.stdout + result.stderr
+    profile = "native-build" if native else "canonical-build"
+    reports = tmp_path / "audit-reports"
+    assert int((reports / f"{profile}-resolution.status").read_text()) != 0
+    assert (
+        "intentional wheel backend failure"
+        in (reports / f"{profile}-resolution.stderr").read_text()
+    )
+    directory = tmp_path / ("rebuilt" if native else "candidate")
+    steps = (job if native else _workflow("ci.yml")["jobs"]["dependency-audit"])["steps"]
+    name = (
+        "Audit native build dependencies strictly"
+        if native
+        else "Audit canonical build dependencies strictly"
+    )
+    command = next(step["run"] for step in steps if step.get("name") == name)
+    audit = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env={**os.environ, "UV_PYTHON": sys.executable},
+        capture_output=True,
+        text=True,
+    )
+    assert audit.returncode == 0, audit.stdout + audit.stderr
+    profiles = ["build", "build-wheel-hook"]
+    if not native:
+        assert list((directory / "dist").glob("*.tar.gz"))
+        profiles += ["build-sdist", "build-sdist-hook"]
+    for profile in profiles:
+        report = json.loads((tmp_path / f"audit-reports/{profile}.json").read_text())
+        assert report["dependencies"]
+        assert all(
+            not item.get("skip_reason") and not item["vulns"] for item in report["dependencies"]
+        )
+    assert not list((directory / "dist").glob("*.whl"))
 
 
 @pytest.fixture
@@ -864,8 +931,7 @@ def test_documented_pipeline_composition_executes() -> None:
     )
     assert sources, "Pipeline guide must contain an executable Python example"
     namespace = {"__name__": "__main__"}
-    for source in sources:
-        exec(compile(source, str(path), "exec", dont_inherit=True), namespace)
+    readme_smoke.execute_blocks(sources, namespace, filename=str(path))
 
 
 def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
@@ -995,13 +1061,65 @@ def test_docs_job_rejects_broken_rst_doctests_and_checks_their_output(
     path.write_text(source.replace("config.n_factors\n1", "config.n_factors\n2"))
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "DocTestFailure" in result.stdout + result.stderr
+    assert "doctest failed" in result.stdout + result.stderr
     path.write_text(
         source + "\n.. code:: python\n\n    assert config.n_factors == factor_count\n"
         "    factor_count += 1\n\n"
         ">>> for count in range(config.n_factors, factor_count + 1):\n"
         "...     print(count)\n1\n2\n"
     )
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("document", "language"),
+    [
+        ("README.md", "pycon"),
+        ("docs/getting-started/quickstart.md", "python-console"),
+        ("README.rst", "python-console"),
+        ("docs/getting-started/console.rst", "pycon"),
+    ],
+)
+def test_docs_job_checks_console_api_output_and_core_dependency_isolation(
+    documentation_job_inputs, bash_executable, document, language
+):
+    path = documentation_job_inputs / document
+    original = path.read_text() if path.exists() else ""
+    example = (
+        ">>> from ml4t.models import PCAConfig\n>>> print(PCAConfig(n_factor=1).n_factors)\n1\n"
+    )
+
+    def write_example(source):
+        if path.suffix == ".rst":
+            path.write_text(
+                f".. code-block:: {language}\n\n"
+                + "\n".join("    " + line for line in source.splitlines())
+                + "\n"
+            )
+        else:
+            block = f"\n```{language}\n{source}```\n"
+            path.write_text(
+                original.replace("\n## Model Families", block + "\n## Model Families", 1)
+                if document == "README.md"
+                else original + block
+            )
+
+    write_example(example)
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "TypeError" in result.stdout + result.stderr
+    example = example.replace("n_factor=", "n_factors=")
+    write_example(example.replace(".n_factors)\n1", ".n_factors)\n2"))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "doctest failed" in result.stdout + result.stderr
+    if path.suffix == ".md":
+        write_example(">>> import yaml\n" + example)
+        result = _run_documentation_job(documentation_job_inputs, bash_executable)
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "No module named 'yaml'" in result.stdout + result.stderr
+    write_example(example)
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
     assert result.returncode == 0, result.stdout + result.stderr
 

@@ -13,6 +13,8 @@ if TYPE_CHECKING:
     from mkdocs.config.defaults import MkDocsConfig
 
 CONFIG = Path(__file__).resolve().parents[2] / "mkdocs.yml"
+PYTHON_LANGUAGES = frozenset({"python", "python3", "py", "py3", "pyi"})
+CONSOLE_LANGUAGES = frozenset({"pycon", "python-console"})
 
 
 @cache
@@ -29,9 +31,10 @@ def _configuration(config_file: Path) -> MkDocsConfig:
 class _PythonBlocks(HTMLParser):
     def __init__(self, section: str | None = None) -> None:
         super().__init__()
-        self.blocks: list[str] = []
-        self.tags: list[tuple[str, bool]] = []
+        self.blocks: list[tuple[str, bool]] = []
+        self.tags: list[tuple[str, str | None]] = []
         self.source: list[str] | None = None
+        self.source_console = False
         self.section = section
         self.active = section is None
         self.found_section = False
@@ -45,13 +48,15 @@ class _PythonBlocks(HTMLParser):
             self.active = False
         if tag == "a":
             self.permalink = "headerlink" in classes
-        python = bool(self.tags and self.tags[-1][1]) or bool(
-            set(classes)
-            & {f"language-{name}" for name in ("python", "python3", "py", "py3", "pyi")}
-        )
-        self.tags.append((tag, python))
-        if tag == "code" and python and any(name == "pre" for name, _ in self.tags):
+        language = self.tags[-1][1] if self.tags else None
+        if set(classes) & {f"language-{name}" for name in CONSOLE_LANGUAGES}:
+            language = "console"
+        elif set(classes) & {f"language-{name}" for name in PYTHON_LANGUAGES}:
+            language = "python"
+        self.tags.append((tag, language))
+        if tag == "code" and language and any(name == "pre" for name, _ in self.tags):
             self.source = []
+            self.source_console = language == "console"
 
     def handle_data(self, data: str) -> None:
         if self.source is not None:
@@ -62,7 +67,7 @@ class _PythonBlocks(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag == "code" and self.source is not None:
             if self.active:
-                self.blocks.append("".join(self.source))
+                self.blocks.append(("".join(self.source), self.source_console))
             self.source = None
         if tag == "h2" and self.heading is not None:
             self.active = " ".join("".join(self.heading).split()) == self.section
@@ -89,8 +94,26 @@ def _blocks(source: str, config_file: Path, section: str | None = None) -> _Pyth
     return parser
 
 
-def extract_python_blocks(source: str, *, config_file: Path = CONFIG) -> list[str]:
+def extract_python_blocks(source: str, *, config_file: Path = CONFIG) -> list[tuple[str, bool]]:
     return _blocks(source, config_file).blocks
+
+
+def execute_blocks(
+    blocks: list[tuple[str, bool]], namespace: dict[str, object], *, filename: str
+) -> None:
+    import doctest
+
+    for source, console in blocks:
+        if console:
+            test = doctest.DocTestParser().get_doctest(source, namespace, filename, filename, 0)
+            test.globs = namespace
+            result = doctest.DocTestRunner(verbose=False, optionflags=doctest.FAIL_FAST).run(
+                test, clear_globs=False
+            )
+            if result.failed:
+                raise RuntimeError(f"doctest failed in {filename}")
+        else:
+            exec(compile(source, filename, "exec", dont_inherit=True), namespace)
 
 
 def execute_document(
@@ -98,11 +121,10 @@ def execute_document(
 ) -> None:
     source = path.read_text(encoding="utf-8")
     if path.suffix != ".rst":
-        for block in extract_python_blocks(source, config_file=config_file):
-            exec(compile(block, str(path), "exec", dont_inherit=True), namespace)
+        execute_blocks(
+            extract_python_blocks(source, config_file=config_file), namespace, filename=str(path)
+        )
         return
-    import doctest
-
     from docutils import nodes
     from docutils.core import publish_doctree
 
@@ -115,22 +137,20 @@ def execute_document(
             "halt_level": 2,
         },
     )
+    blocks = []
     for node in tree.findall(
         lambda item: isinstance(item, (nodes.literal_block, nodes.doctest_block))
     ):
         if isinstance(node, nodes.doctest_block):
-            test = doctest.DocTestParser().get_doctest(
-                node.rawsource, namespace, str(path), str(path), (node.line or 1) - 1
-            )
-            test.globs = namespace
-            doctest.DebugRunner(verbose=False).run(test, clear_globs=False)
-        elif {"python", "python3", "py", "py3", "pyi"}.intersection(
-            label.casefold() for label in node["classes"]
-        ):
-            exec(compile(node.rawsource, str(path), "exec", dont_inherit=True), namespace)
+            blocks.append((node.rawsource, True))
+        else:
+            languages = {label.casefold() for label in node["classes"]}
+            if (PYTHON_LANGUAGES | CONSOLE_LANGUAGES) & languages:
+                blocks.append((node.rawsource, bool(CONSOLE_LANGUAGES & languages)))
+    execute_blocks(blocks, namespace, filename=str(path))
 
 
-def extract_quick_start(source: str, *, config_file: Path = CONFIG) -> list[str]:
+def extract_quick_start(source: str, *, config_file: Path = CONFIG) -> list[tuple[str, bool]]:
     parser = _blocks(source, config_file, section="Quick Start")
     if not parser.found_section:
         raise ValueError("README has no Quick Start section")
@@ -139,7 +159,9 @@ def extract_quick_start(source: str, *, config_file: Path = CONFIG) -> list[str]
     return parser.blocks
 
 
-def execute(blocks: list[str], expected_version: str, *, filename: str = "README.md") -> None:
+def execute(
+    blocks: list[tuple[str, bool]], expected_version: str, *, filename: str = "README.md"
+) -> None:
     import numpy as np
 
     import ml4t.models as models
@@ -150,8 +172,7 @@ def execute(blocks: list[str], expected_version: str, *, filename: str = "README
         )
     np.random.seed(0)
     namespace = {"__name__": "__main__"}
-    for source in blocks:
-        exec(compile(source, filename, "exec", dont_inherit=True), namespace)
+    execute_blocks(blocks, namespace, filename=filename)
 
 
 def run(readme: Path, expected_version: str) -> None:

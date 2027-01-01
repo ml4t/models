@@ -85,21 +85,23 @@ def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None
             requirements = candidate_dir / f"{profile}-requirements.in"
             subprocess.run(["uv", "venv", "--python", python, environment], check=True)
             _install_build_requirements(source, environment, requirements, target)
-            subprocess.run(
-                [
-                    "uv",
-                    "build",
-                    f"--{target}",
-                    "--no-build-isolation",
-                    "--python",
-                    environment,
-                    "--out-dir",
-                    str(candidate_dir / "dist"),
-                    str(source),
-                ],
-                check=True,
-            )
-            freeze_requirements(candidate_dir / f"{profile}-requirements.txt", environment)
+            try:
+                subprocess.run(
+                    [
+                        "uv",
+                        "build",
+                        f"--{target}",
+                        "--no-build-isolation",
+                        "--python",
+                        environment,
+                        "--out-dir",
+                        str(candidate_dir / "dist"),
+                        str(source),
+                    ],
+                    check=True,
+                )
+            finally:
+                freeze_requirements(candidate_dir / f"{profile}-requirements.txt", environment)
             if target == "sdist":
                 (sdist,) = (candidate_dir / "dist").glob("*.tar.gz")
                 extracted = Path(directory) / "source"
