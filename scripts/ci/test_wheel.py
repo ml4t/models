@@ -204,8 +204,13 @@ def _test_profile(
     python = _new_venv(root, mode, python_version)
     requirement = str(wheel) if mode == "core" else f"{wheel}[{extra}]"
     _run(["uv", "pip", "install", "--python", str(python), requirement])
+    inventory_failure = None
     if audit_dir is not None:
-        _inventory(python, audit_dir / f"runtime-{extra}-requirements.txt")
+        try:
+            _inventory(python, audit_dir / f"runtime-{extra}-requirements.txt")
+        except (subprocess.CalledProcessError, RuntimeError) as error:
+            inventory_failure = error
+            print(f"{mode} runtime inventory failed: {error}", file=sys.stderr)
     if mode == "core":
         _core_smoke(python)
         blocks = root / "readme-blocks.json"
@@ -244,6 +249,8 @@ def _test_profile(
         ]
     )
     _test_contracts(python, root, mode)
+    if inventory_failure is not None:
+        raise inventory_failure
 
 
 def _test_contracts(test_python: Path, root: Path, mode: str) -> None:

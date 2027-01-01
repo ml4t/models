@@ -21,6 +21,9 @@ Used by:
 - `RPPCAModel`
 
 This contract is for stable-ID panels where a global entity axis is meaningful across time.
+Supply `returns_tn` with shape `(T, N)`, `chars_tnp` with shape `(T, N, P)`,
+`timestamps` of length `T` and `asset_ids` of length `N`. The arrays must share the same
+time and asset order.
 
 ```python
 from ml4t.models import PersistentPanelBatch
@@ -54,6 +57,8 @@ Used by:
 - `StochasticDiscountFactorModel`
 
 This contract represents dated observed cross-sections with a date-local slot axis.
+This example uses the arrays above, plus `context_tq` with shape `(T, Q)` and
+a boolean `mask_tn` with shape `(T, N)` indicating observed returns.
 
 ```python
 from ml4t.models import CrossSectionBatch
@@ -91,6 +96,10 @@ Used by:
 - `DeepPortfolioModel`
 
 This contract is for sequence-to-allocation models.
+Supply `features_btnf` with shape `(B, T, N, F)` and `returns_btn` with shape `(B, T, N)`,
+with the `timestamps` and `asset_ids` defined above. The optional inputs
+`prev_weights_bn`, `costs_n`, `group_ids_n` and `adjacency_nn` have shapes `(B, N)`,
+`(N,)`, `(N,)` and `(N, N)` respectively; set them to `None` when unused.
 
 ```python
 from ml4t.models import PortfolioSequenceBatch

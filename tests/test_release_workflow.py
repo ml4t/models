@@ -957,14 +957,15 @@ def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
         *(ROOT / "docs").rglob("*.md"),
         *(ROOT / "docs").rglob("*.rst"),
     ]
-    for path in sorted(paths):
-        namespace = {
-            "__name__": "__main__",
-            "batch": cross_section,
+    inputs = {
+        "docs/user-guide/stochastic-discount-factor.md": {"batch": cross_section},
+        "docs/user-guide/direct-asset-prediction.md": {
             "train_batch": batches[0],
             "val_batch": batches[1],
             "test_batch": batches[2],
-            "asset_forecast": forecast,
+        },
+        "docs/user-guide/integration.md": {"asset_forecast": forecast},
+        "docs/user-guide/data-contracts.md": {
             "returns_tn": portfolio.returns[0],
             "chars_tnp": portfolio.features[0],
             "context_tq": np.zeros((portfolio.features.shape[1], 2)),
@@ -977,7 +978,10 @@ def test_documented_markdown_examples_execute(tmp_path, monkeypatch) -> None:
             "costs_n": None,
             "group_ids_n": None,
             "adjacency_nn": None,
-        }
+        },
+    }
+    for path in sorted(paths):
+        namespace = {"__name__": "__main__", **inputs.get(path.relative_to(ROOT).as_posix(), {})}
         readme_smoke.execute_document(path, namespace, config_file=ROOT / "mkdocs.yml")
 
 
@@ -995,6 +999,41 @@ def test_docs_job_rejects_a_missing_calendar_handoff_import(
     assert "backtest_inputs_from_asset_forecast" in result.stdout + result.stderr
     path.write_text(original)
     result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("document", "source", "definition"),
+    [
+        (
+            "docs/getting-started/undeclared-input.md",
+            "print(batch.returns.shape)",
+            "import numpy as np\nfrom ml4t.models import CrossSectionBatch\n"
+            "batch = CrossSectionBatch(characteristics=np.ones((2, 3, 1)), "
+            "returns=np.zeros((2, 3)))\n",
+        ),
+        (
+            "docs/user-guide/stochastic-discount-factor.md",
+            "print(returns_tn.shape)",
+            "import numpy as np\nreturns_tn = np.zeros((2, 3))\n",
+        ),
+    ],
+)
+def test_docs_job_rejects_inputs_not_declared_by_that_page(
+    documentation_job_inputs, bash_executable, document, source, definition
+):
+    path = documentation_job_inputs / document
+    original = path.read_text() if path.exists() else ""
+    path.write_text(original + f"\n```python\n{source}\n```\n")
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    (documentation_job_inputs / "undeclared-input.stdout").write_text(result.stdout)
+    (documentation_job_inputs / "undeclared-input.stderr").write_text(result.stderr)
+    assert result.returncode != 0, "an undeclared input escaped the actual documentation gate"
+    assert "NameError" in result.stdout + result.stderr
+    path.write_text(original + f"\n```python\n{definition}{source}\n```\n")
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    (documentation_job_inputs / "declared-input.stdout").write_text(result.stdout)
+    (documentation_job_inputs / "declared-input.stderr").write_text(result.stderr)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -1381,6 +1420,52 @@ def test_installed_optional_contracts_and_inventory_survive_a_core_failure(
     profiles = json.loads((reports / "installed-profiles.json").read_text())
     assert profiles["core"] == "failure"
     assert profiles[mode] == "success"
+
+
+@pytest.mark.parametrize("mode", ["full", "integration"])
+def test_installed_contracts_run_after_inventory_failure_and_still_block_the_profile(
+    candidate_dir, tmp_path, bash_executable, mode
+):
+    _copy_installed_inputs(candidate_dir, tmp_path)
+    producer = tmp_path / "scripts/ci/candidate.py"
+    original = producer.read_text()
+    producer.write_text(original.replace('"freeze",', '"freeze", "--invalid-inventory-option",', 1))
+    markers = {}
+    for profile, name in (("core", "test_types.py"), (mode, "test_integration_surfaces.py")):
+        marker = tmp_path / f"{profile}-contracts-executed.txt"
+        markers[profile] = marker
+        path = tmp_path / "tests" / name
+        path.write_text(
+            path.read_text() + "\ndef test_installed_contract_runs_despite_inventory_failure():\n"
+            "    from pathlib import Path\n"
+            f"    Path({str(marker)!r}).write_text('complete')\n"
+        )
+    job = "stable-platform" if mode == "full" else "python-prerelease"
+    command = next(
+        step["run"]
+        for step in _workflow("ci.yml")["jobs"][job]["steps"]
+        if step.get("name")
+        in {"Test installed candidate", "Test installed core and integration candidate"}
+    ).replace("${{ steps.setup-python.outputs.python-path }}", sys.executable)
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=tmp_path,
+        env={**os.environ, "UV_PYTHON": sys.executable},
+        capture_output=True,
+        text=True,
+    )
+    (tmp_path / "inventory-failure.stdout").write_text(result.stdout)
+    (tmp_path / "inventory-failure.stderr").write_text(result.stderr)
+    assert result.returncode != 0, "inventory failure must remain blocking"
+    assert "--invalid-inventory-option" in result.stdout + result.stderr
+    for profile, marker in markers.items():
+        assert marker.is_file(), f"inventory failure suppressed installed {profile} contracts"
+    reports = tmp_path / "audit-reports"
+    profiles = json.loads((reports / "installed-profiles.json").read_text())
+    assert profiles == {"core": "failure", mode: "failure"}
+    assert not list(reports.glob("runtime-*-requirements.txt"))
+    phase = "installed" if mode == "full" else "installed-integration"
+    assert (reports / f"{phase}-resolution.status").read_text().strip() != "0"
 
 
 def test_prerelease_candidate_executes_installed_integration_contracts(
