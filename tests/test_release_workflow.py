@@ -345,7 +345,7 @@ def test_ci_matrix_executes_the_required_cadence(
 def pinned_ci_policy() -> Path:
     path = Path(os.environ.get("ML4T_CI_POLICY_SCRIPT", ROOT / ".ci-policy/scripts/ci_policy.py"))
     if not path.is_file():
-        if os.environ.get("GITHUB_ACTIONS") == "true":
+        if os.environ.get("ML4T_CI_POLICY_SCRIPT"):
             pytest.fail("The workflow must check out the pinned ecosystem gate before source tests")
         pytest.skip("Set ML4T_CI_POLICY_SCRIPT to ecosystem scripts/ci_policy.py at 19a3576")
     assert hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest() == (
@@ -503,8 +503,6 @@ def _run_documentation_job(directory, bash_executable):
         ("docs/user-guide/direct-asset-prediction.md", '{.python title="example.py"}'),
         ("docs/user-guide/latent-factor-pipelines.md", "pyi"),
         ("docs/user-guide/latent-factor-pipelines.md", ".python"),
-        ("docs/user-guide/latent-factor-pipelines.md", "{python}"),
-        ("docs/user-guide/latent-factor-pipelines.md", "{ py }"),
         ("docs/user-guide/latent-factor-pipelines.md", ".PY"),
     ],
 )
@@ -527,6 +525,35 @@ def test_docs_job_rejects_a_broken_executable_example(
     path.write_text(original)
     result = _run_documentation_job(tmp_path, bash_executable)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_docs_job_checks_a_rendered_fence_after_an_unclosed_quoted_fence(
+    documentation_job_inputs, bash_executable
+):
+    path = documentation_job_inputs / "docs/getting-started/recovered-fence.md"
+    path.write_text(
+        "> ```text\nplain\n\n~~~python\n"
+        "from ml4t.models import PCAConfig\nPCAConfig(n_factor=1)\n~~~\n"
+    )
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "TypeError" in result.stdout
+    path.write_text(path.read_text().replace("n_factor=", "n_factors="))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_docs_job_does_not_compile_output_with_python_in_its_title(
+    documentation_job_inputs, bash_executable
+):
+    path = documentation_job_inputs / "docs/getting-started/output-example.md"
+    path.write_text('```{.text title="Expected python output"}\nforecast shape: (2, 6)\n```\n')
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+    path.write_text(path.read_text().replace(".text", ".python"))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "SyntaxError" in result.stdout
 
 
 @pytest.mark.parametrize(

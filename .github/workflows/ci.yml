@@ -165,6 +165,8 @@ jobs:
           persist-credentials: false
 
       - name: Measure coverage
+        env:
+          ML4T_CI_POLICY_SCRIPT: .ci-policy/scripts/ci_policy.py
         run: uv run pytest tests/ -q --cov-report=json:coverage.json
 
       - name: Enforce coverage thresholds
@@ -316,6 +318,8 @@ jobs:
           persist-credentials: false
 
       - name: Run source tests
+        env:
+          ML4T_CI_POLICY_SCRIPT: .ci-policy/scripts/ci_policy.py
         run: uv run pytest tests/ -q --tb=short
 
       - name: Run type check

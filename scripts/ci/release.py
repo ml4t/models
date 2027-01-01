@@ -132,6 +132,8 @@ def verify_install(
         name,
         "--with",
         f"{name}=={version}",
+        "--with",
+        "pymdown-extensions[extra]>=10.0",
         "python",
         "-I",
         str(script),

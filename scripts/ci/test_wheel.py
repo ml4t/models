@@ -192,6 +192,7 @@ def test_wheel(
                     "pytest>=9.0.3",
                     "pytest-cov>=5.0.0",
                     "ty>=0.0.32",
+                    "pymdown-extensions[extra]>=10.0",
                 ]
             )
         else:

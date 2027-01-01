@@ -3,48 +3,51 @@
 from __future__ import annotations
 
 import argparse
-import re
-import textwrap
+from html.parser import HTMLParser
 from pathlib import Path
 
-
-def _unquote(line: str, depth: int) -> str:
-    for _ in range(depth):
-        line = re.sub(r"^[ \t]*>[ \t]?", "", line, count=1)
-    return line
+import markdown
 
 
-def extract_python_blocks(markdown: str) -> list[str]:
-    blocks = []
-    fence = ""
-    python = False
-    lines: list[str] = []
-    quote_depth = 0
-    for line in markdown.splitlines(keepends=True):
-        if fence:
-            line = _unquote(line, quote_depth)
-            stripped = line.strip()
-            if len(stripped) >= len(fence) and set(stripped) == {fence[0]}:
-                if python:
-                    blocks.append(textwrap.dedent("".join(lines)))
-                fence = ""
-                lines = []
-            else:
-                lines.append(line)
-            continue
-        quote_depth = 0
-        while prefix := re.match(r"[ \t]*>[ \t]?", line):
-            quote_depth += 1
-            line = line[prefix.end() :]
-        if opening := re.fullmatch(r"[ \t]*(`{3,}|~{3,})([^\r\n]*)", line.rstrip("\r\n")):
-            fence, info = opening.groups()
-            info = info.strip().casefold()
-            if info.startswith("{") and info.endswith("}"):
-                info = info[1:-1].strip()
-                python = bool(re.search(r"(?:^|\s)\.?\b(?:python3?|py(?:3|i)?)(?:\s|$)", info))
-            else:
-                python = bool(re.match(r"\.?(?:python3?|py(?:3|i)?)(?:\s|$)", info))
-    return blocks
+class _PythonBlocks(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.blocks: list[str] = []
+        self.tags: list[tuple[str, bool]] = []
+        self.source: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        classes = (dict(attrs).get("class") or "").casefold().split()
+        python = bool(self.tags and self.tags[-1][1]) or bool(
+            set(classes)
+            & {f"language-{name}" for name in ("python", "python3", "py", "py3", "pyi")}
+        )
+        self.tags.append((tag, python))
+        if tag == "code" and python and any(name == "pre" for name, _ in self.tags):
+            self.source = []
+
+    def handle_data(self, data: str) -> None:
+        if self.source is not None:
+            self.source.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "code" and self.source is not None:
+            self.blocks.append("".join(self.source))
+            self.source = None
+        while self.tags:
+            if self.tags.pop()[0] == tag:
+                break
+
+
+def extract_python_blocks(source: str) -> list[str]:
+    rendered = markdown.markdown(
+        source,
+        extensions=["attr_list", "pymdownx.highlight", "pymdownx.superfences"],
+        extension_configs={"pymdownx.highlight": {"pygments_lang_class": True}},
+    )
+    parser = _PythonBlocks()
+    parser.feed(rendered)
+    return parser.blocks
 
 
 def extract_quick_start(markdown: str) -> str:
