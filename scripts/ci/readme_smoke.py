@@ -1,4 +1,4 @@
-"""Execute the first README quick-start example against an installed distribution."""
+"""Execute README quick-start examples against an installed distribution."""
 
 from __future__ import annotations
 
@@ -8,14 +8,22 @@ import textwrap
 from pathlib import Path
 
 
+def _unquote(line: str, depth: int) -> str:
+    for _ in range(depth):
+        line = re.sub(r"^[ \t]*>[ \t]?", "", line, count=1)
+    return line
+
+
 def extract_python_blocks(markdown: str) -> list[str]:
     blocks = []
     fence = ""
     python = False
     lines: list[str] = []
+    quote_depth = 0
     for line in markdown.splitlines(keepends=True):
-        stripped = line.strip()
         if fence:
+            line = _unquote(line, quote_depth)
+            stripped = line.strip()
             if len(stripped) >= len(fence) and set(stripped) == {fence[0]}:
                 if python:
                     blocks.append(textwrap.dedent("".join(lines)))
@@ -23,13 +31,18 @@ def extract_python_blocks(markdown: str) -> list[str]:
                 lines = []
             else:
                 lines.append(line)
-        elif opening := re.fullmatch(r"[ \t]*(`{3,}|~{3,})([^\r\n]*)", line.rstrip("\r\n")):
+            continue
+        quote_depth = 0
+        while prefix := re.match(r"[ \t]*>[ \t]?", line):
+            quote_depth += 1
+            line = line[prefix.end() :]
+        if opening := re.fullmatch(r"[ \t]*(`{3,}|~{3,})([^\r\n]*)", line.rstrip("\r\n")):
             fence, info = opening.groups()
-            info = info.strip()
-            python = bool(re.match(r"(?:python|py)(?:\s|$)", info)) or (
+            info = info.strip().casefold()
+            python = bool(re.match(r"(?:python3?|py(?:3|i)?)(?:\s|$)", info)) or (
                 info.startswith("{")
                 and info.endswith("}")
-                and bool(re.search(r"(?:^|\s)\.(?:python|py)(?:\s|$)", info[1:-1]))
+                and bool(re.search(r"(?:^|\s)\.(?:python3?|py(?:3|i)?)(?:\s|$)", info[1:-1]))
             )
     return blocks
 

@@ -469,6 +469,7 @@ def _run_documentation_job(directory, bash_executable):
         ("docs/getting-started/quickstart.md", '{.python title="quickstart.py"}'),
         ("docs/user-guide/latent-factor-pipelines.md", '{.python title="pipeline.py"}'),
         ("docs/user-guide/direct-asset-prediction.md", '{.python title="example.py"}'),
+        ("docs/user-guide/latent-factor-pipelines.md", "pyi"),
     ],
 )
 def test_docs_job_rejects_a_broken_executable_example(
@@ -626,5 +627,61 @@ def test_audit_retains_real_scanner_setup_failure(tmp_path, bash_executable, fai
     )
     assert result.returncode == 2, result.stdout + result.stderr
     reports = tmp_path / "audit-reports"
-    assert int((reports / "scanner-setup.status").read_text()) != 0
-    assert (reports / "scanner-setup.stderr").read_text()
+    assert int((reports / "runtime-scanner-setup.status").read_text()) != 0
+    assert (reports / "runtime-scanner-setup.stderr").read_text()
+
+
+@pytest.mark.parametrize(
+    ("opening", "body_prefix"),
+    [
+        ("> ```python\n", "> "),
+        ("> > ```Python3\n", "> > "),
+        ('> - Example\n>\n>     ```{.py3 title="config.py"}\n', ">     "),
+    ],
+)
+def test_docs_job_rejects_broken_python_inside_markdown_containers(
+    documentation_job_inputs, bash_executable, opening, body_prefix
+):
+    path = documentation_job_inputs / "docs/getting-started/container-example.md"
+    lines = [
+        "from ml4t.models import PCAConfig",
+        "def config():",
+        "    return PCAConfig(n_factor=1)",
+        "config()",
+        "```",
+    ]
+    path.write_text(opening + "\n".join(body_prefix + line for line in lines) + "\n")
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "TypeError" in result.stdout
+    path.write_text(path.read_text().replace("n_factor=", "n_factors="))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_later_audit_preserves_the_setup_failure_that_blocked_an_earlier_profile(
+    tmp_path, bash_executable
+):
+    script = ROOT / "scripts/ci/dependency_audit.sh"
+    result = subprocess.run(
+        [bash_executable, str(script), "--strict", "runtime", "unused.txt"],
+        cwd=tmp_path,
+        env={**os.environ, "UV_PYTHON": str(tmp_path / "missing-interpreter")},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    requirements = tmp_path / "build.txt"
+    requirements.write_text(f"numpy=={np.__version__}\n")
+    result = subprocess.run(
+        [bash_executable, str(script), "--strict", "build", str(requirements)],
+        cwd=tmp_path,
+        env={**os.environ, "UV_PYTHON": sys.executable},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    reports = tmp_path / "audit-reports"
+    assert int((reports / "runtime-scanner-setup.status").read_text()) != 0
+    assert (reports / "runtime-scanner-setup.stderr").read_text()
+    assert (reports / "build-scanner-setup.status").read_text().strip() == "0"

@@ -3,6 +3,8 @@ set -euo pipefail
 
 mkdir -p audit-reports
 scanner="$PWD/.venv-audit-scanner"
+setup_profile=contributor
+if [[ "${1:-}" == --strict ]]; then setup_profile=$2; fi
 setup_scanner() {
   if [[ ! -d "$scanner" ]]; then
     uv venv "$scanner" --python "$UV_PYTHON" || return "$?"
@@ -10,8 +12,9 @@ setup_scanner() {
   uv pip install --python "$scanner" pip-audit
 }
 setup_status=0
-setup_scanner > audit-reports/scanner-setup.stdout 2> audit-reports/scanner-setup.stderr || setup_status=$?
-printf '%s\n' "$setup_status" > audit-reports/scanner-setup.status
+setup_scanner > "audit-reports/$setup_profile-scanner-setup.stdout" \
+  2> "audit-reports/$setup_profile-scanner-setup.stderr" || setup_status=$?
+printf '%s\n' "$setup_status" > "audit-reports/$setup_profile-scanner-setup.status"
 [[ "$setup_status" == 0 ]] || exit 2
 
 scan() {
