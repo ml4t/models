@@ -2,6 +2,10 @@ name: CI
 
 on:
   workflow_call:
+    outputs:
+      candidate_artifact:
+        description: Immutable artifact ID verified after all applicable qualification gates
+        value: ${{ jobs.qualify.outputs.candidate_artifact }}
     inputs:
       release_version:
         description: Version the candidate must expose when called for a release
@@ -75,33 +79,25 @@ jobs:
     needs: policy
     runs-on: ubuntu-latest
     outputs:
-      sha: ${{ steps.audit-base.outputs.sha }}
+      sha: ${{ steps.baseline-evidence.outcome == 'success' && steps.audit-base.outputs.sha || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Restore trusted baseline for a develop rerun
-        id: restore-base
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' && github.run_attempt != '1' }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: trusted-audit-baseline
-          path: ${{ runner.temp }}/ml4t-audit-baseline
-
       - name: Select trusted contributor baseline
         id: audit-base
         if: ${{ success() }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          RESTORED_BASELINE: ${{ steps.restore-base.outcome == 'success' }}
         run: bash scripts/ci/dependency_audit.sh --base
 
       - name: Retain trusted baseline snapshot
-        if: ${{ !cancelled() && steps.audit-base.outcome == 'success' && github.run_attempt == '1' }}
+        id: baseline-evidence
+        if: ${{ !cancelled() && steps.audit-base.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: trusted-audit-baseline
+          name: trusted-audit-baseline-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ml4t-audit-baseline/trusted-base.sha
           if-no-files-found: error
 
@@ -358,6 +354,7 @@ jobs:
           overwrite: true
           path: candidate/
           if-no-files-found: error
+          retention-days: 90
 
   stable-platform:
     if: ${{ !cancelled() && needs.policy.result == 'success' && needs.policy.outputs.docs_only != 'true' && (needs.build-candidate.result == 'success' || needs.build-candidate.result == 'failure') }}
@@ -850,7 +847,7 @@ jobs:
       - name: Qualify public neural workflows on MPS
         id: hardware
         timeout-minutes: 5
-        if: ${{ !cancelled() && steps.install-candidate.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install-candidate.outcome == 'success' && steps.audit-core.outcome == 'success' && steps.audit-optional.outcome == 'success' && steps.audit-evidence.outcome == 'success' }}
         run: >-
           .mps-venv/bin/python scripts/ci/hardware_qualification.py
           --device mps --output mps-qualification.json
@@ -946,6 +943,7 @@ jobs:
           persist-credentials: false
 
       - name: Audit hardware core runtime strictly
+        id: audit-core
         if: ${{ !cancelled() && steps.candidate-identity.outcome == 'success' }}
         shell: bash
         env:
@@ -961,6 +959,7 @@ jobs:
           bash scripts/ci/dependency_audit.sh --strict runtime-core audit-reports/runtime-core-requirements.txt
 
       - name: Audit installed optional hardware runtime
+        id: audit-optional
         if: ${{ !cancelled() && steps.setup-python.outcome == 'success' }}
         shell: bash
         env:
@@ -979,6 +978,7 @@ jobs:
           bash scripts/ci/dependency_audit.sh --optional runtime-all audit-reports/runtime-all-requirements.txt
 
       - name: Retain hardware runtime audit
+        id: audit-evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -990,7 +990,7 @@ jobs:
       - name: Qualify public neural workflows on CUDA
         id: hardware
         timeout-minutes: 10
-        if: ${{ !cancelled() && steps.install-candidate.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install-candidate.outcome == 'success' && steps.audit-core.outcome == 'success' && steps.audit-optional.outcome == 'success' && steps.audit-evidence.outcome == 'success' }}
         run: >-
           .cuda-venv/bin/python scripts/ci/hardware_qualification.py
           --device cuda
@@ -1048,6 +1048,8 @@ jobs:
     name: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && inputs.release_version == '' && 'Maintenance CI decision' || 'CI decision' }}
     if: always()
     runs-on: ubuntu-latest
+    outputs:
+      candidate_artifact: ${{ steps.qualified-identity.outcome == 'success' && needs.build-candidate.outputs.candidate_artifact || '' }}
     needs: [policy, audit-baseline, lint, typecheck, coverage, docs, build-candidate, stable-platform, python-prerelease, dependency-audit, macos-audit, cuda-qualification]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1095,9 +1097,10 @@ jobs:
         if: needs.policy.outputs.docs_only != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-candidate
+          artifact-ids: ${{ needs.build-candidate.outputs.candidate_artifact }}
           path: candidate
       - name: Verify qualified candidate identity
+        id: qualified-identity
         if: needs.policy.outputs.docs_only != 'true'
         run: python source/scripts/ci/candidate.py verify candidate --expected-commit "${{ github.sha }}"
 

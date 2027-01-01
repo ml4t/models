@@ -241,8 +241,8 @@ def test_release_workflow_reuses_one_commit_bound_candidate() -> None:
         "select-candidate",
         "docs",
     ]
-    assert jobs["github-release"]["needs"] == ["validate", "publish"]
-    assert jobs["verify-release"]["needs"] == ["validate", "github-release"]
+    assert jobs["github-release"]["needs"] == ["validate", "publish", "select-candidate"]
+    assert jobs["verify-release"]["needs"] == ["validate", "github-release", "select-candidate"]
 
     workflow_text = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "uv build" not in workflow_text
@@ -791,42 +791,39 @@ def test_baseline_event_identity_cannot_be_overridden_by_checkout(tmp_path, bash
             "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_OUTPUT": str(output),
             "RUNNER_TEMP": str(runner),
-            "RESTORED_BASELINE": "false",
         },
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert output.read_text().strip() == "sha=" + "a" * 40, (
-        "candidate-controlled or un-restored snapshot replaced the event's trusted base"
+        "candidate-controlled or retained snapshot replaced the event's trusted base"
     )
     assert snapshot.read_text().strip() == "a" * 40
 
 
-def test_develop_rerun_requires_successfully_restored_external_snapshot(tmp_path, bash_executable):
-    candidate = tmp_path / "audit-baseline/trusted-base.sha"
-    candidate.parent.mkdir()
-    candidate.write_text("f" * 40 + "\n")
-    snapshot = tmp_path.parent / (tmp_path.name + "-runner/ml4t-audit-baseline/trusted-base.sha")
-    snapshot.parent.mkdir(parents=True)
-    snapshot.write_text("b" * 40 + "\n")
+def test_develop_rerun_uses_event_predecessor_without_a_retained_snapshot(
+    tmp_path, bash_executable
+):
+    output = tmp_path / "github-output"
     settings = {
         **os.environ,
         "BASE_SHA": "a" * 40,
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_REF": "refs/heads/develop",
         "GITHUB_RUN_ATTEMPT": "2",
-        "GITHUB_OUTPUT": str(tmp_path / "github-output"),
-        "RUNNER_TEMP": str(snapshot.parent.parent),
-        "RESTORED_BASELINE": "false",
+        "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path / "runner"),
     }
     command = [bash_executable, str(ROOT / "scripts/ci/dependency_audit.sh"), "--base"]
+    result = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output.read_text().strip() == "sha=" + "a" * 40
+    settings["BASE_SHA"] = "invalid event identity"
     rejected = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
-    assert rejected.returncode == 2, "a rerun consumed a snapshot without a successful restore"
-    settings["RESTORED_BASELINE"] = "true"
-    accepted = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
-    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
-    assert (tmp_path / "github-output").read_text().strip() == "sha=" + "b" * 40
+    assert rejected.returncode == 2, (
+        "a retained snapshot must not replace an invalid event identity"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1547,12 +1544,13 @@ def test_strict_scan_rejects_a_report_that_omits_an_exported_package(
     )
     requirements = tmp_path / "requirements.txt"
     candidate.freeze_requirements(requirements, str(environment), exclude_project=True)
-    (tmp_path / "filtered-requirements.txt").write_text(f"numpy=={np.__version__}\n")
+    filtered = tmp_path / "filtered-requirements.txt"
+    filtered.write_text(f"numpy=={np.__version__}\n")
     script = tmp_path / "scripts/ci/dependency_audit.sh"
     original = script.read_text()
     script.write_text(
         original.replace(
-            '--requirement "$requirements"', "--requirement filtered-requirements.txt", 1
+            '--requirement "$requirements"', f"--requirement {shlex.quote(str(filtered))}", 1
         )
     )
     settings = {
@@ -2371,7 +2369,7 @@ def test_failed_comparison_input_keeps_the_independent_scan_and_blocks_compariso
     baseline.mkdir()
     for name in ("pyproject.toml", "uv.lock"):
         shutil.copy2(tmp_path / name, baseline / name)
-    _commit_audit_baseline(baseline)
+    base_sha = _commit_audit_baseline(baseline)
     subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
     subprocess.run(
         [
@@ -2418,12 +2416,12 @@ def test_failed_comparison_input_keeps_the_independent_scan_and_blocks_compariso
         "RELEASE_VERSION": "",
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_REF": "refs/heads/develop",
-        "BASE_SHA": "a" * 40,
+        "BASE_SHA": "",
         "GITHUB_OUTPUT": str(output),
         "RUNNER_TEMP": str(tmp_path / "runner"),
         "GITHUB_RUN_ATTEMPT": "1",
-        "RESTORED_BASELINE": "false",
     }
+    Path(env["RUNNER_TEMP"]).mkdir()
     selection = subprocess.run(
         [bash_executable, script, "--base"], cwd=tmp_path, env=env, capture_output=True, text=True
     )
@@ -2453,7 +2451,7 @@ def test_failed_comparison_input_keeps_the_independent_scan_and_blocks_compariso
     subprocess.run(
         ["git", "-C", str(tmp_path), "remote", "set-url", "origin", str(baseline)], check=True
     )
-    env["BASE_SHA"] = "a" * 40
+    env["BASE_SHA"] = base_sha
     selection = subprocess.run(
         [bash_executable, script, "--base"], cwd=tmp_path, env=env, capture_output=True, text=True
     )
@@ -2588,11 +2586,10 @@ def test_develop_audit_baseline_stays_pinned_when_main_advances(tmp_path, bash_e
         **os.environ,
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_REF": "refs/heads/develop",
-        "BASE_SHA": "a" * 40,
+        "BASE_SHA": first,
         "GITHUB_OUTPUT": str(output),
         "RUNNER_TEMP": str(tmp_path / "runner-first"),
         "GITHUB_RUN_ATTEMPT": "1",
-        "RESTORED_BASELINE": "false",
     }
 
     def select():
@@ -2609,7 +2606,7 @@ def test_develop_audit_baseline_stays_pinned_when_main_advances(tmp_path, bash_e
     assert select() == first
     second = commit("numpy==2.5.5")
     assert second != first
-    settings.update(GITHUB_RUN_ATTEMPT="2", RESTORED_BASELINE="true")
+    settings["GITHUB_RUN_ATTEMPT"] = "2"
     assert select() == first, "a later job or attempt selected a different live main baseline"
     retained = Path(settings["RUNNER_TEMP"]) / "ml4t-audit-baseline/trusted-base.sha"
     assert retained.read_text().strip() == first
@@ -2622,7 +2619,7 @@ def test_develop_audit_baseline_stays_pinned_when_main_advances(tmp_path, bash_e
     settings["RUNNER_TEMP"] = str(restored_snapshot.parent.parent)
     output = restored / "github-output"
     settings["GITHUB_OUTPUT"] = str(output)
-    assert select() == first, "a new attempt changed the restored baseline snapshot"
+    assert select() == first, "a new attempt changed the event predecessor"
     assert (working / "audit-reports/trusted-base.sha").read_text().strip() == first
     subprocess.run(
         [
@@ -2636,7 +2633,7 @@ def test_develop_audit_baseline_stays_pinned_when_main_advances(tmp_path, bash_e
         ],
         check=True,
     )
-    assert select() == first, "a restored run snapshot must not consult the live remote again"
+    assert select() == first, "event predecessor selection must not consult the live remote"
     retained.write_text("invalid snapshot\n")
     result = subprocess.run(
         [bash_executable, script, "--base"],
@@ -2645,7 +2642,9 @@ def test_develop_audit_baseline_stays_pinned_when_main_advances(tmp_path, bash_e
         capture_output=True,
         text=True,
     )
-    assert result.returncode == 2, "invalid retained identity must not silently select a new base"
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output.read_text().splitlines()[-1] == "sha=" + first
+    assert retained.read_text().strip() == first
 
 
 @pytest.mark.parametrize("failure", ["install", "render", "execute"])
@@ -3072,3 +3071,63 @@ def test_trusted_contributor_lock_export_never_executes_the_baseline_backend(
     assert not marker.exists(), "exporting a trusted lock executed its build backend"
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / "audit-reports/base-validation.status").read_text().strip() == "0"
+
+
+@pytest.mark.parametrize("location", ["checkout", "pythonpath"])
+@pytest.mark.parametrize("module", ["pip_audit", "json"])
+def test_trusted_audit_python_does_not_import_candidate_modules(
+    tmp_path, bash_executable, pinned_dependency_audit, location, module
+):
+    _copy_audit_inputs(None, tmp_path)
+    shadow = tmp_path if location == "checkout" else tmp_path / "candidate-modules"
+    shadow.mkdir(exist_ok=True)
+    marker = tmp_path / "candidate-module-imported"
+    (shadow / f"{module}.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('imported')\n"
+        "raise RuntimeError('candidate module imported by trusted audit')\n"
+    )
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("packaging==25.0\n")
+    environment = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "ML4T_DEPENDENCY_AUDIT_SCRIPT": str(pinned_dependency_audit.resolve()),
+    }
+    if location == "pythonpath":
+        environment["PYTHONPATH"] = str(shadow)
+    result = subprocess.run(
+        [
+            bash_executable,
+            "scripts/ci/dependency_audit.sh",
+            "--strict",
+            "runtime",
+            str(requirements),
+        ],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    (tmp_path / "candidate-import.stdout").write_text(result.stdout)
+    (tmp_path / "candidate-import.stderr").write_text(result.stderr)
+    assert not marker.exists(), "trusted audit imported a candidate-controlled Python module"
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "audit-reports/runtime-validation.status").read_text().strip() == "0"
+
+
+def test_strict_docs_rejects_an_unresolved_extensionless_route(documentation_job_inputs):
+    page = documentation_job_inputs / "docs/user-guide/index.md"
+    page.write_text(page.read_text() + "\n[Quickstart](../getting-started/missing-quickstart/)\n")
+    command = [sys.executable, "-m", "mkdocs", "build", "--strict"]
+    environment = {**os.environ, "PYTHONPATH": str(ROOT) + os.pathsep + str(ROOT / "src")}
+    rejected = subprocess.run(
+        command, cwd=documentation_job_inputs, env=environment, capture_output=True, text=True
+    )
+    assert rejected.returncode != 0, "strict prose build accepted an unresolved extensionless route"
+    assert "missing-quickstart/" in rejected.stdout + rejected.stderr
+    page.write_text(page.read_text().replace("missing-quickstart/", "quickstart.md"))
+    accepted = subprocess.run(
+        command, cwd=documentation_job_inputs, env=environment, capture_output=True, text=True
+    )
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr

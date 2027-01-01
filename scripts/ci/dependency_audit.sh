@@ -3,17 +3,6 @@ set -euo pipefail
 
 if [[ "${1:-}" == --base ]]; then
   snapshot="${RUNNER_TEMP:?}/ml4t-audit-baseline/trusted-base.sha"
-  if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/develop && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
-    if [[ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]]; then
-      [[ "${RESTORED_BASELINE:-false}" == true ]] || {
-        printf 'Develop rerun requires a successfully restored baseline snapshot\n' >&2
-        exit 2
-      }
-      BASE_SHA="$(cat "$snapshot")" || exit 2
-    else
-      BASE_SHA="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
-    fi
-  fi
   [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
     printf 'Invalid trusted base SHA: expected a full lowercase commit SHA\n' >&2
     exit 2
@@ -46,10 +35,26 @@ trusted_uv() {
   local variable
   local options=()
   while IFS= read -r variable; do
-    case "$variable" in UV_*|PIP_*) options+=(-u "$variable");; esac
+    case "$variable" in UV_*|PIP_*|PYTHON*) options+=(-u "$variable");; esac
   done < <(compgen -e)
   env "${options[@]}" uv --no-config "$@"
 }
+
+new_audit_directory() (
+  cd "${RUNNER_TEMP:-${TMPDIR:-/tmp}}" && mktemp -d "$PWD/ml4t-audit.XXXXXX"
+)
+
+absolute_path() {
+  python -I -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$1"
+}
+
+trusted_python() (
+  local directory
+  directory="$(new_audit_directory)" || return "$?"
+  trap 'rm -rf -- "$directory"' EXIT
+  cd "$directory" || return "$?"
+  trusted_uv run --no-project --python "$scanner" python -I "$@"
+)
 
 scanner="$PWD/.venv-audit-scanner"
 setup_profile=contributor
@@ -70,15 +75,17 @@ printf '%s\n' "$setup_status" > "audit-reports/$setup_profile-scanner-setup.stat
 
 scan() {
   local profile=$1 requirements=$2 status=0 validation_status=0
+  requirements="$(absolute_path "$requirements")" || return 2
+  local report="$PWD/audit-reports/$profile.json" validator policy
+  validator="$(absolute_path "$(dirname "${BASH_SOURCE[0]}")/candidate.py")" || return 2
+  policy="$(absolute_path "${ML4T_DEPENDENCY_AUDIT_SCRIPT:-.audit-policy/scripts/dependency_audit.py}")" || return 2
   : > "audit-reports/$profile.json"
-  trusted_uv run --no-project --python "$scanner" python -m pip_audit --strict --disable-pip --no-deps \
+  trusted_python -m pip_audit --strict --disable-pip --no-deps \
     --progress-spinner off --format json --requirement "$requirements" \
-    --output "audit-reports/$profile.json" > "audit-reports/$profile.stdout" \
+    --output "$report" > "audit-reports/$profile.stdout" \
     2> "audit-reports/$profile.stderr" || status=$?
   printf '%s\n' "$status" > "audit-reports/$profile.status"
-  trusted_uv run --no-project --python "$scanner" python "$(dirname "${BASH_SOURCE[0]}")/candidate.py" \
-    validate-audit "audit-reports/$profile.json" "$requirements" \
-    --policy "${ML4T_DEPENDENCY_AUDIT_SCRIPT:-.audit-policy/scripts/dependency_audit.py}" \
+  trusted_python "$validator" validate-audit "$report" "$requirements" --policy "$policy" \
     > "audit-reports/$profile-validation.stdout" \
     2> "audit-reports/$profile-validation.stderr" || validation_status=$?
   printf '%s\n' "$validation_status" > "audit-reports/$profile-validation.status"
@@ -132,14 +139,14 @@ resolve_contributor() {
 resolve_base() (
   local profile=$1 project=$2 extra=${3:-} directory requirements
   requirements="$PWD/audit-reports/$profile-requirements.txt"
-  directory="$(cd "${RUNNER_TEMP:-${TMPDIR:-/tmp}}" && mktemp -d "$PWD/ml4t-audit.XXXXXX")" || return "$?"
+  directory="$(new_audit_directory)" || return "$?"
   trap 'rm -rf -- "$directory"' EXIT
   git -C "$project" archive "$BASE_SHA" | tar -x -C "$directory" || return "$?"
   if [[ -z "$extra" ]]; then
     trusted_uv --directory "$directory" export --frozen --no-default-groups --group dev --extra docs \
       --no-emit-project --no-hashes --no-header --no-annotate --output-file "$requirements"
   else
-    python - "$directory/pyproject.toml" <<'PYTHON' || return 2
+    python -I - "$directory/pyproject.toml" <<'PYTHON' || return 2
 import sys, tomllib
 from pathlib import Path
 
@@ -222,8 +229,9 @@ else
     exit 2
   fi
   decision_status=0
-  python .audit-policy/scripts/dependency_audit.py --scope models/contributor \
-    --candidate "audit-reports/$candidate_profile.json" --baseline "audit-reports/$base_profile.json" \
+  policy="$(absolute_path "${ML4T_DEPENDENCY_AUDIT_SCRIPT:-.audit-policy/scripts/dependency_audit.py}")" || exit 2
+  trusted_python "$policy" --scope models/contributor \
+    --candidate "$PWD/audit-reports/$candidate_profile.json" --baseline "$PWD/audit-reports/$base_profile.json" \
     > "audit-reports/$decision.jsonl" 2> "audit-reports/$decision.stderr" || decision_status=$?
   printf '%s\n' "$decision_status" > "audit-reports/$decision.status"
   cat "audit-reports/$decision.stderr" >&2

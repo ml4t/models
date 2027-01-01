@@ -7,6 +7,7 @@ repo_name: ml4t/models
 validation:
   links:
     anchors: warn
+    unrecognized_links: warn
 
 exclude_docs: |
   /_includes/
