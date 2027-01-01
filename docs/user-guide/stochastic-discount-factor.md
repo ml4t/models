@@ -119,6 +119,8 @@ target.
 
 ## Typical Workflow
 
+With a `CrossSectionBatch` named `batch`, this short CPU run checks fitting and extraction.
+
 ```python
 from ml4t.models import (
     CrossSectionBatch,
@@ -128,8 +130,12 @@ from ml4t.models import (
 
 model = StochasticDiscountFactorModel(
     StochasticDiscountFactorConfig(
-        checkpoint_epochs=(256, 512, 768, 1024),
-        default_checkpoint=("conditional", 1024),
+        n_epochs_unc=2,
+        n_epochs_moment=1,
+        n_epochs_cond=2,
+        checkpoint_epochs=(2,),
+        default_checkpoint=("conditional", 2),
+        device="cpu",
     )
 )
 

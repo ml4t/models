@@ -75,10 +75,12 @@ so you can evaluate intermediate training horizons explicitly.
 
 ## Example
 
+Given separate training, validation and test batches, this short CPU run checks the API.
+
 ```python
 from ml4t.models import CrossSectionBatch, SAEConfig, SAEModel
 
-model = SAEModel(SAEConfig(n_epochs=50, checkpoint_interval=5))
+model = SAEModel(SAEConfig(n_epochs=2, checkpoint_interval=2, device="cpu"))
 fit_summary = model.fit(train_batch, validation_batch=val_batch)
 signals = model.predict(test_batch)
 ```

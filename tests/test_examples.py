@@ -28,5 +28,7 @@ def test_documented_quickstart_executes(capsys: pytest.CaptureFixture[str]) -> N
     content = (root / "docs/getting-started/quickstart.md").read_text(encoding="utf-8")
     sources = extract_python_blocks(content)
     assert sources, "Quickstart must contain an executable Python example"
-    exec(compile(sources[0], "quickstart.md", "exec"), {"__name__": "__main__"})
+    namespace = {"__name__": "__main__"}
+    for source in sources:
+        exec(compile(source, "quickstart.md", "exec"), namespace)
     assert capsys.readouterr().out == "forecast shape: (2, 6)\n"

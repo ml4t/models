@@ -5,16 +5,19 @@ from __future__ import annotations
 import ast
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
 
-from ml4t.models import __version__
-from scripts.ci import readme_smoke, release, verify_docs_deployment
+from ml4t.models import __version__, backtest_inputs_from_asset_forecast
+from scripts.ci import hardware_qualification, readme_smoke, release, verify_docs_deployment
 
 ROOT = Path(__file__).parents[1]
 COMMIT = "a" * 40
@@ -426,6 +429,35 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(
     assert len(list((directory / "dist").glob("*.whl"))) == 1
 
 
+@pytest.fixture
+def documentation_job_inputs(tmp_path):
+    for relative in ("README.md", "tests/test_release_workflow.py", "tests/test_examples.py"):
+        destination = tmp_path / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / relative, destination)
+    for directory in ("docs", "examples"):
+        shutil.copytree(ROOT / directory, tmp_path / directory)
+    return tmp_path
+
+
+def _run_documentation_job(directory, bash_executable):
+    job = _workflow("ci.yml")["jobs"]["docs"]
+    command = next(
+        step["run"] for step in job["steps"] if step.get("name") == "Execute documentation examples"
+    )
+    return subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=directory,
+        env={
+            **os.environ,
+            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+            "PYTHONPATH": str(ROOT),
+        },
+        capture_output=True,
+        text=True,
+    )
+
+
 @pytest.mark.parametrize(
     ("document", "fence_info"),
     [
@@ -440,19 +472,9 @@ def test_candidate_build_inventory_includes_a_new_backend_requirement(
     ],
 )
 def test_docs_job_rejects_a_broken_executable_example(
-    tmp_path, document, fence_info, bash_executable
+    documentation_job_inputs, document, fence_info, bash_executable
 ):
-    for relative in (
-        "README.md",
-        "docs/getting-started/quickstart.md",
-        "docs/user-guide/latent-factor-pipelines.md",
-        "docs/user-guide/direct-asset-prediction.md",
-        "tests/test_release_workflow.py",
-        "tests/test_examples.py",
-    ):
-        destination = tmp_path / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / relative, destination)
+    tmp_path = documentation_job_inputs
     path = tmp_path / document
     original = path.read_text().replace("```python\n", f"```{fence_info}\n", 1)
     path.write_text(
@@ -462,29 +484,34 @@ def test_docs_job_rejects_a_broken_executable_example(
             1,
         )
     )
-    job = _workflow("ci.yml")["jobs"]["docs"]
-    command = next(
-        step["run"] for step in job["steps"] if step.get("name") == "Execute documentation examples"
-    )
-    environment = {
-        **os.environ,
-        "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
-        "PYTHONPATH": str(ROOT),
-    }
-    result = subprocess.run(
-        [bash_executable, "-e", "-c", command],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        text=True,
-    )
+    result = _run_documentation_job(tmp_path, bash_executable)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "missing_documentation_dependency" in result.stdout
-
     path.write_text(original)
-    subprocess.run(
-        [bash_executable, "-e", "-c", command], cwd=tmp_path, env=environment, check=True
-    )
+    result = _run_documentation_job(tmp_path, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("document", "correct", "broken"),
+    [
+        ("direct-asset-prediction.md", "model.predict(test_batch)", "model.predcit(test_batch)"),
+        ("stochastic-discount-factor.md", "model.extract(batch)", "model.extrcat(batch)"),
+    ],
+)
+def test_docs_job_rejects_a_broken_guide_api_call(
+    documentation_job_inputs, bash_executable, document, correct, broken
+):
+    path = documentation_job_inputs / "docs/user-guide" / document
+    original = path.read_text()
+    assert correct in original
+    path.write_text(original.replace(correct, broken, 1))
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "AttributeError" in result.stdout
+    path.write_text(original)
+    result = _run_documentation_job(documentation_job_inputs, bash_executable)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_documented_python_imports_resolve() -> None:
@@ -503,3 +530,46 @@ def test_documented_pipeline_composition_executes() -> None:
     assert sources, "Pipeline guide must contain an executable Python example"
     for source in sources:
         exec(compile(source, str(path), "exec"), {"__name__": "__main__"})
+
+
+def test_documented_user_guides_execute(tmp_path, monkeypatch) -> None:
+    cross_section = hardware_qualification._cross_section()
+    portfolio = hardware_qualification._portfolio_batch()
+    batches = [
+        replace(
+            cross_section,
+            characteristics=cross_section.characteristics[span],
+            returns=cross_section.returns[span],
+            context_features=cross_section.context_features[span],
+            timestamps=cross_section.timestamps[span],
+        )
+        for span in (slice(0, 4), slice(4, 6), slice(6, 8))
+    ]
+    forecast = runpy.run_path(str(ROOT / "examples/latent_factor_pipeline.py"))[
+        "prediction"
+    ].asset_forecast
+    monkeypatch.chdir(tmp_path)
+    for path in sorted((ROOT / "docs/user-guide").rglob("*.md")):
+        namespace = {
+            "__name__": "__main__",
+            "batch": cross_section,
+            "train_batch": batches[0],
+            "val_batch": batches[1],
+            "test_batch": batches[2],
+            "asset_forecast": forecast,
+            "backtest_inputs_from_asset_forecast": backtest_inputs_from_asset_forecast,
+            "returns_tn": portfolio.returns[0],
+            "chars_tnp": portfolio.features[0],
+            "context_tq": np.zeros((portfolio.features.shape[1], 2)),
+            "mask_tn": np.ones(portfolio.returns.shape[1:], dtype=bool),
+            "timestamps": portfolio.timestamps,
+            "asset_ids": portfolio.asset_ids,
+            "features_btnf": portfolio.features,
+            "returns_btn": portfolio.returns,
+            "prev_weights_bn": None,
+            "costs_n": None,
+            "group_ids_n": None,
+            "adjacency_nn": None,
+        }
+        for source in readme_smoke.extract_python_blocks(path.read_text(encoding="utf-8")):
+            exec(compile(source, str(path), "exec"), namespace)
