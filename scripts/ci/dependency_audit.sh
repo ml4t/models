@@ -168,7 +168,7 @@ if {"dependencies", "optional-dependencies"}.intersection(project.get("dynamic",
     raise ValueError("Trusted-base dependency auditing requires static dependency metadata")
 PYTHON
     trusted_uv --directory "$directory" pip compile "$directory/pyproject.toml" --extra "$extra" \
-      --no-sources --default-index https://pypi.org/simple --index-strategy first-index \
+      --no-build --no-sources --default-index https://pypi.org/simple --index-strategy first-index \
       --resolution highest --upgrade --python "$UV_PYTHON" --no-annotate --no-header \
       --output-file "$requirements"
   fi

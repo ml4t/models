@@ -292,6 +292,10 @@ def execute_blocks(
         for source, console in blocks:
             if console:
                 test = doctest.DocTestParser().get_doctest(source, namespace, filename, filename, 0)
+                if not any(
+                    not example.options.get(doctest.SKIP, False) for example in test.examples
+                ):
+                    raise ValueError(f"Console block in {filename} has no runnable examples")
                 runner = doctest.DocTestRunner(verbose=False, optionflags=doctest.FAIL_FAST)
                 for example in test.examples:
                     if not example.options.get(doctest.SKIP, False):
@@ -432,13 +436,19 @@ def main() -> None:
         )
     elif args.blocks:
         payload = json.loads(args.blocks.read_text(encoding="utf-8"))
+        failures = []
         for example in payload["examples"]:
-            execute_isolated(
-                execute,
-                example["blocks"],
-                args.expected_version or payload["version"],
-                filename=example["path"],
-            )
+            try:
+                execute_isolated(
+                    execute,
+                    example["blocks"],
+                    args.expected_version or payload["version"],
+                    filename=example["path"],
+                )
+            except RuntimeError as error:
+                failures.append(RuntimeError(f"{example['path']}: {error}"))
+        if failures:
+            raise ExceptionGroup("Quickstart examples failed", failures)
     else:
         if args.expected_version is None:
             parser.error("--expected-version is required when executing the README directly")

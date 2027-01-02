@@ -35,7 +35,7 @@ jobs:
     name: Classify change
     runs-on: ubuntu-latest
     outputs:
-      docs_only: ${{ steps.classify.outputs.docs_only }}
+      docs_only: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'false' || steps.classify.outputs.docs_only }}
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1082,14 +1082,14 @@ jobs:
           fi
           code=(lint typecheck coverage build-candidate stable-platform python-prerelease dependency-audit macos-audit)
           if [[ "$DOCS_ONLY" == true ]]; then
-            skipped+=("${code[@]}" cuda-qualification)
+            skipped+=("${code[@]}")
           else
             required+=("${code[@]}")
-            if [[ -n "$RELEASE" ]] || [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
-              required+=(cuda-qualification)
-            else
-              skipped+=(cuda-qualification)
-            fi
+          fi
+          if [[ -n "$RELEASE" ]] || [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            required+=(cuda-qualification)
+          else
+            skipped+=(cuda-qualification)
           fi
           arguments=(--required "${required[@]}")
           if [[ "${#skipped[@]}" -gt 0 ]]; then

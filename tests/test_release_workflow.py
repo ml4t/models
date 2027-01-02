@@ -455,7 +455,7 @@ def test_required_ci_rejects_failed_or_missing_macos_audits(
     [
         ("pull_request", "refs/pull/73/merge", "", "false", False),
         ("push", "refs/heads/main", "", "false", True),
-        ("push", "refs/heads/main", "", "true", False),
+        ("push", "refs/heads/main", "", "true", True),
         ("push", "refs/heads/develop", "", "false", False),
         ("schedule", "refs/heads/main", "", "false", False),
         ("workflow_dispatch", "refs/heads/main", "", "false", False),
@@ -463,7 +463,7 @@ def test_required_ci_rejects_failed_or_missing_macos_audits(
     ],
 )
 @pytest.mark.parametrize("docs_result", ["success", "failure", "cancelled", "skipped", "missing"])
-def test_ci_partition_requires_cuda_for_code_on_main_and_releases(
+def test_ci_partition_requires_cuda_on_main_and_releases(
     event, ref, version, docs, cuda_required, docs_result, bash_executable, pinned_ci_policy
 ) -> None:
     code = (
@@ -501,6 +501,31 @@ def test_ci_partition_requires_cuda_for_code_on_main_and_releases(
     assert result.returncode == (0 if docs_result == "success" else 1), (
         result.stdout + result.stderr
     )
+
+
+def test_main_prose_push_cannot_qualify_without_cuda_evidence(bash_executable, pinned_ci_policy):
+    jobs = _workflow("ci.yml")["jobs"]
+    needs = {name: {"result": "skipped"} for name in jobs["qualify"]["needs"]}
+    needs.update(policy={"result": "success"}, docs={"result": "success"})
+    environment = {
+        "DOCS_ONLY": "true",
+        "RELEASE": "",
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/main",
+    }
+    for outcome in ("skipped", "failure", "cancelled", "success"):
+        needs["cuda-qualification"] = {"result": outcome}
+        decision = _run_ci_gate("qualify", needs, bash_executable, pinned_ci_policy, environment)
+        alias = _run_ci_gate(
+            "legacy-decision",
+            {"qualify": {"result": "success" if decision.returncode == 0 else "failure"}},
+            bash_executable,
+            pinned_ci_policy,
+            environment,
+        )
+        expected = 0 if outcome == "success" else 1
+        assert decision.returncode == expected, decision.stdout + decision.stderr
+        assert alias.returncode == expected, alias.stdout + alias.stderr
 
 
 @pytest.mark.parametrize("job_name", ["build-candidate", "stable-platform"])
@@ -920,6 +945,59 @@ def test_quickstart_failure_cannot_suppress_broader_guide_diagnostics(
     accepted = _run_documentation_job(directory, bash_executable)
     (directory / "independent-examples-restored.stdout").write_text(accepted.stdout)
     (directory / "independent-examples-restored.stderr").write_text(accepted.stderr)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+
+
+def test_failed_readme_keeps_site_quickstart_in_the_core_only_environment(
+    documentation_job_inputs, bash_executable
+):
+    directory = documentation_job_inputs
+    readme = directory / "README.md"
+    quickstart = directory / "docs/getting-started/quickstart.md"
+    original_readme, original_quickstart = readme.read_text(), quickstart.read_text()
+    readme.write_text(
+        original_readme.replace(
+            "```python\n", "```python\nimport missing_ci_readme_dependency\n", 1
+        )
+    )
+    quickstart.write_text(original_quickstart.replace("```python\n", "```python\nimport yaml\n", 1))
+    for restored in (False, True):
+        if restored:
+            readme.write_text(original_readme)
+        result = _run_documentation_job(directory, bash_executable, core_only=True)
+        (directory / f"isolated-quickstarts-{restored}.stdout").write_text(result.stdout)
+        (directory / f"isolated-quickstarts-{restored}.stderr").write_text(result.stderr)
+        assert result.returncode != 0
+        if not restored:
+            assert "missing_ci_readme_dependency" in result.stdout + result.stderr
+        assert "No module named 'yaml'" in result.stdout + result.stderr, (
+            "README failure suppressed the site's independent core dependency check"
+        )
+    quickstart.write_text(original_quickstart)
+    accepted = _run_documentation_job(directory, bash_executable, core_only=True)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+
+
+@pytest.mark.parametrize("document", ["README.md", "docs/getting-started/quickstart.md"])
+@pytest.mark.parametrize(
+    "source", ["", "import missing_ci_console_prompt\n", ">>> 42 # doctest: +SKIP\n"]
+)
+def test_console_fence_without_runnable_examples_cannot_qualify_a_quickstart(
+    documentation_job_inputs, bash_executable, document, source
+):
+    path = documentation_job_inputs / document
+
+    def write_console(text):
+        path.write_text("# Models\n\n## Quick Start\n\n```pycon\n" + text + "```\n")
+
+    write_console(source)
+    rejected = _run_documentation_job(documentation_job_inputs, bash_executable, core_only=True)
+    assert rejected.returncode != 0, "a console fence executed no examples and still qualified"
+    assert "no runnable examples" in rejected.stdout + rejected.stderr
+    write_console(
+        ">>> from ml4t.models import PCAConfig\n>>> PCAConfig(n_factors=1).n_factors\n1\n"
+    )
+    accepted = _run_documentation_job(documentation_job_inputs, bash_executable, core_only=True)
     assert accepted.returncode == 0, accepted.stdout + accepted.stderr
 
 
@@ -2620,6 +2698,14 @@ def test_optional_runtime_reports_existing_findings_but_blocks_new_and_release_f
         )
         assert result.returncode == expected, result.stdout + result.stderr
 
+    audit(2)
+    resolution = (reports / f"{profile}-base-resolution.stderr").read_text()
+    assert "htmlmin" in resolution and "building from source is" in resolution
+    assert "disabled" in resolution
+    subprocess.run(["uv", "pip", "uninstall", "--python", str(environment), "htmlmin"], check=True)
+    candidate.freeze_requirements(reports / f"{profile}-requirements.txt", str(environment))
+    metadata = metadata.replace(', "htmlmin==0.1.12"', "")
+    baseline.write_text(metadata)
     audit(0)
     assert (reports / f"{profile}-decision.status").read_text().strip() == "0"
     assert (reports / f"{profile}-decision.stderr").is_file()
@@ -3420,6 +3506,69 @@ def test_candidate_resolver_settings_cannot_change_the_trusted_optional_baseline
     report = json.loads((tmp_path / "audit-reports/runtime-all-base.json").read_text())
     jinja = next(item for item in report["dependencies"] if item["name"].lower() == "jinja2")
     assert jinja["version"] != "3.1.5" and not jinja["vulns"]
+
+
+def test_optional_baseline_dependency_metadata_never_runs_a_source_backend(
+    tmp_path, bash_executable, pinned_dependency_audit
+):
+    from scripts.ci import candidate
+
+    _copy_audit_inputs(None, tmp_path)
+    dependency = tmp_path / "source-dependency"
+    dependency.mkdir()
+    marker = tmp_path / "dependency-backend-executed"
+    (dependency / "pyproject.toml").write_text(
+        '[build-system]\nrequires=[]\nbuild-backend="record_backend"\nbackend-path=["."]\n'
+        '[project]\nname="ci-baseline-source-probe"\nversion="0.0.1"\ndynamic=["dependencies"]\n'
+    )
+    (dependency / "record_backend.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('metadata backend ran')\n"
+        "raise RuntimeError('source dependency backend must not run')\n"
+    )
+    baseline = tmp_path / ".audit-base"
+    baseline.mkdir()
+    project = baseline / "pyproject.toml"
+    reference = f"ci-baseline-source-probe @ {dependency.as_uri()}"
+    project.write_text(
+        '[project]\nname="ml4t-models"\nversion="0.0.0"\n'
+        f"dependencies=[{json.dumps(reference)}]\n[project.optional-dependencies]\nall=[]\n"
+    )
+    runtime = tmp_path / "runtime"
+    subprocess.run(["uv", "venv", str(runtime), "--python", sys.executable], check=True)
+    subprocess.run(
+        ["uv", "pip", "install", "--python", str(runtime), f"numpy=={np.__version__}"], check=True
+    )
+    requirements = tmp_path / "audit-reports/runtime-all-requirements.txt"
+    candidate.freeze_requirements(requirements, str(runtime))
+    command = [
+        bash_executable,
+        "scripts/ci/dependency_audit.sh",
+        "--optional",
+        "runtime-all",
+        str(requirements),
+    ]
+    settings = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "RELEASE_VERSION": "",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "BASE_SHA": _commit_audit_baseline(baseline),
+    }
+    rejected = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    (tmp_path / "source-baseline.stdout").write_text(rejected.stdout)
+    (tmp_path / "source-baseline.stderr").write_text(rejected.stderr)
+    assert rejected.returncode == 2, rejected.stdout + rejected.stderr
+    assert not marker.exists(), "trusted baseline dependency resolution executed a source backend"
+    assert (
+        tmp_path / "audit-reports/runtime-all-base-resolution.status"
+    ).read_text().strip() != "0"
+    project.write_text(
+        project.read_text().replace(json.dumps(reference), json.dumps(f"numpy=={np.__version__}"))
+    )
+    settings["BASE_SHA"] = _commit_audit_baseline(baseline)
+    restored = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+    assert restored.returncode == 0, restored.stdout + restored.stderr
 
 
 @pytest.mark.parametrize("cross_page", [False, True])
