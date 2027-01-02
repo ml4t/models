@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +24,7 @@ from scripts.ci import hardware_qualification, readme_smoke, release, verify_doc
 
 ROOT = Path(__file__).parents[1]
 COMMIT = "a" * 40
+DEPENDENCY_POLICY_DIGEST = "97c4a7fb49982eb95617e346cd1ba60c59d0aa892e15da3e724e69a51e20d1c5"
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +42,24 @@ def _workflow(name: str) -> dict:
     )
     assert isinstance(value, dict)
     return value
+
+
+def _run_workflow_step(jobs, directory, bash_executable, environment, job, name, expected, label):
+    step = next(step for step in jobs[job]["steps"] if step.get("name") == name)
+    command = step["run"].replace(
+        "${{ steps.setup-python.outputs.python-path }}", environment["UV_PYTHON"]
+    )
+    result = subprocess.run(
+        [bash_executable, "-e", "-c", command],
+        cwd=directory,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    (directory / f"{label}.stdout").write_text(result.stdout)
+    (directory / f"{label}.stderr").write_text(result.stderr)
+    assert result.returncode == expected, result.stdout + result.stderr
+    return result
 
 
 def test_preflight_requires_an_unpublished_current_main_candidate() -> None:
@@ -365,7 +385,7 @@ def pinned_dependency_audit() -> Path:
     return _pinned_script(
         "ML4T_DEPENDENCY_AUDIT_SCRIPT",
         ".audit-policy/scripts/dependency_audit.py",
-        "97c4a7fb49982eb95617e346cd1ba60c59d0aa892e15da3e724e69a51e20d1c5",
+        DEPENDENCY_POLICY_DIGEST,
     )
 
 
@@ -378,7 +398,7 @@ def _pinned_script(variable, relative, digest) -> Path:
     assert hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest() == digest, (
         "The full CLI regression requires the production policy revision"
     )
-    return path
+    return path.resolve()
 
 
 def _run_ci_gate(job_name, needs, bash_executable, pinned_ci_policy, environment):
@@ -578,6 +598,96 @@ def _stage_canonical_build_inputs(directory):
     destination.mkdir(parents=True, exist_ok=True)
     for path in (directory / "candidate").glob("build*-requirements.*"):
         shutil.copy2(path, destination / path.name)
+
+
+@pytest.mark.parametrize(
+    ("native", "profile"),
+    [
+        (False, "build-sdist-hook"),
+        (False, "build-sdist"),
+        (False, "build-wheel-hook"),
+        (False, "build"),
+        (True, "build-wheel-hook"),
+        (True, "build"),
+    ],
+)
+def test_build_inventory_failure_cannot_suppress_available_artifact_checks(
+    tmp_path, bash_executable, pinned_dependency_audit, native, profile
+):
+    from scripts.ci import candidate
+
+    _build_phase_project(tmp_path, False)
+    jobs = _workflow("ci.yml")["jobs"]
+    settings = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "ML4T_DEPENDENCY_AUDIT_SCRIPT": str(pinned_dependency_audit),
+    }
+    execute = partial(_run_workflow_step, jobs, tmp_path, bash_executable, settings)
+    execute("build-candidate", "Build candidate", 0, "reference-build")
+    candidate.create(tmp_path / "candidate", COMMIT, "b" * 40)
+    job = "stable-platform" if native else "build-candidate"
+    name = "Rebuild wheel" if native else "Build candidate"
+    if native:
+        execute(job, name, 0, "reference-native-build")
+    directory = tmp_path / ("rebuilt" if native else "candidate")
+    inventory = directory / f"{profile}-requirements.txt"
+    assert inventory.read_text().strip()
+    for artifact in (directory / "dist").iterdir():
+        artifact.unlink()
+    producer = tmp_path / "scripts/ci/candidate.py"
+    original = producer.read_text()
+    producer.write_text(
+        original.replace(
+            '"freeze",',
+            f'"freeze", *(["--invalid-inventory-option"] if '
+            f'destination.name == "{profile}-requirements.txt" else []),',
+            1,
+        )
+    )
+    built = execute(job, name, 0, "build-with-failed-inventory")
+    assert list((directory / "dist").glob("*.whl")), built.stdout + built.stderr
+    assert "BUILD-PHASE=wheel:" in built.stdout + built.stderr
+    assert inventory.read_text().strip(), "the earlier inventory must not qualify a failed export"
+    assert inventory.with_suffix(".status").read_text().strip() != "0"
+    assert "--invalid-inventory-option" in inventory.with_suffix(".stderr").read_text()
+    if native:
+        execute(job, "Verify platform-independent wheel contents", 0, "available-wheel-check")
+    else:
+        assert list((directory / "dist").glob("*.tar.gz"))
+        candidate.create(directory, COMMIT, "b" * 40)
+        candidate.verify(directory, expected_commit=COMMIT)
+        for step in (
+            "Install build checks",
+            "Export metadata checker inventory",
+            "Verify package metadata",
+        ):
+            execute(job, step, 0, step.lower().replace(" ", "-"))
+    if not native:
+        _stage_canonical_build_inputs(tmp_path)
+    audit_job = job if native else "dependency-audit"
+    audit_name = (
+        "Audit native build dependencies strictly"
+        if native
+        else "Audit canonical build dependencies strictly"
+    )
+    execute(audit_job, audit_name, 2, "failed-inventory-audit")
+    reports = tmp_path / "audit-reports"
+    assert (reports / f"{profile}-resolution.status").read_text().strip() != "0"
+    profiles = {"build", "build-wheel-hook"}
+    if not native:
+        profiles |= {"build-sdist", "build-sdist-hook"}
+    for available in profiles - {profile}:
+        report = json.loads((reports / f"{available}.json").read_text())
+        assert report["dependencies"]
+        assert all(
+            not item.get("skip_reason") and not item["vulns"] for item in report["dependencies"]
+        )
+    producer.write_text(original)
+    execute(job, name, 0, "restored-build-inventory")
+    if not native:
+        _stage_canonical_build_inputs(tmp_path)
+    execute(audit_job, audit_name, 0, "restored-inventory-audit")
 
 
 @pytest.mark.parametrize("exact_pins", [False, True])
@@ -1482,7 +1592,9 @@ def test_audits_reject_empty_inventory_from_a_real_environment(
     script = str(ROOT / "scripts/ci/dependency_audit.sh")
     if profile == "build":
         for phase in ["build", "build-wheel-hook", "build-sdist", "build-sdist-hook"]:
-            shutil.copy2(requirements, tmp_path / f"{phase}-requirements.txt")
+            candidate._record_build_inventory(
+                tmp_path / f"{phase}-requirements.txt", str(environment)
+            )
         arguments = ["--build", str(tmp_path), "sdist"]
     elif profile == "optional-release":
         arguments = ["--optional", "runtime-all", str(requirements)]
@@ -1518,7 +1630,9 @@ def test_audits_reject_empty_inventory_from_a_real_environment(
     candidate.freeze_requirements(requirements, str(environment), exclude_project=True)
     if profile == "build":
         for phase in ["build", "build-wheel-hook", "build-sdist", "build-sdist-hook"]:
-            shutil.copy2(requirements, tmp_path / f"{phase}-requirements.txt")
+            candidate._record_build_inventory(
+                tmp_path / f"{phase}-requirements.txt", str(environment)
+            )
     result = subprocess.run(
         [bash_executable, script, *arguments],
         cwd=tmp_path,
@@ -1875,8 +1989,9 @@ def _break_contributor_environment(directory):
     return settings
 
 
+@pytest.mark.parametrize("policy_location", ["inherited", "relative-checkout"])
 def test_metadata_inventory_failure_cannot_suppress_an_installed_checker(
-    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit
+    candidate_dir, tmp_path, bash_executable, pinned_dependency_audit, monkeypatch, policy_location
 ):
     _copy_audit_inputs(candidate_dir, tmp_path)
     producer = tmp_path / "scripts/ci/candidate.py"
@@ -1889,28 +2004,27 @@ def test_metadata_inventory_failure_cannot_suppress_an_installed_checker(
             1,
         )
     )
+    policy = pinned_dependency_audit
+    if policy_location == "relative-checkout":
+        checkout = tmp_path / "policy-checkout"
+        relative = ".audit-policy/scripts/dependency_audit.py"
+        destination = checkout / relative
+        destination.parent.mkdir(parents=True)
+        shutil.copy2(pinned_dependency_audit.resolve(), destination)
+        with monkeypatch.context() as context:
+            context.chdir(checkout)
+            context.setenv("ML4T_DEPENDENCY_AUDIT_SCRIPT", relative)
+            policy = _pinned_script(
+                "ML4T_DEPENDENCY_AUDIT_SCRIPT", relative, DEPENDENCY_POLICY_DIGEST
+            )
     jobs = _workflow("ci.yml")["jobs"]
     settings = {
         **os.environ,
         "UV_PYTHON": sys.executable,
-        "ML4T_DEPENDENCY_AUDIT_SCRIPT": str(pinned_dependency_audit),
+        "ML4T_DEPENDENCY_AUDIT_SCRIPT": str(policy),
     }
 
-    def execute(job, name, expected, label):
-        step = next(step for step in jobs[job]["steps"] if step.get("name") == name)
-        command = step["run"].replace(
-            "${{ steps.setup-python.outputs.python-path }}", sys.executable
-        )
-        result = subprocess.run(
-            [bash_executable, "-e", "-c", command],
-            cwd=tmp_path,
-            env=settings,
-            capture_output=True,
-            text=True,
-        )
-        (tmp_path / f"{label}.stdout").write_text(result.stdout)
-        (tmp_path / f"{label}.stderr").write_text(result.stderr)
-        assert result.returncode == expected, result.stdout + result.stderr
+    execute = partial(_run_workflow_step, jobs, tmp_path, bash_executable, settings)
 
     execute("build-candidate", "Install build checks", 0, "checker-install")
     execute("build-candidate", "Export metadata checker inventory", 2, "checker-inventory-failure")
@@ -3189,6 +3303,7 @@ def test_strict_docs_rejects_a_missing_site_anchor(documentation_job_inputs, cro
         "data-srcset",
         "plain-srcset",
         "preload-srcset",
+        "video-poster",
     ],
 )
 def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
@@ -3213,7 +3328,8 @@ def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
             "https://www.ml4trading.io/docs/models/getting-started/quickstart/",
         ),
     }
-    if "srcset" in target:
+    media = "srcset" in target or target == "video-poster"
+    if media:
         images = directory / "docs/images"
         images.mkdir(exist_ok=True)
         (images / "qualified-ci-responsive.svg").write_text(
@@ -3221,16 +3337,17 @@ def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
         )
         fallback = "../images/qualified-ci-responsive.svg"
         missing = "../images/missing-ci-responsive.svg"
-        responsive = {
+        media_markup = {
             "img-srcset": f'<img src="{fallback}" srcset="{fallback} 1x, {missing} 2x">',
             "source-srcset": f'<picture><source srcset="{fallback} 400w, {missing} 800w"><img src="{fallback}"></picture>',
             "data-srcset": f'<img src="{fallback}" srcset="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E 1x, {missing} 2x">',
             "plain-srcset": f'<img src="{fallback}" srcset="{fallback}, {missing}">',
             "preload-srcset": f'<link rel="preload" as="image" href="{fallback}" imagesrcset="{fallback} 1x, {missing} 2x">',
+            "video-poster": f'<video src="{fallback}" poster="{missing}"></video>',
         }[target]
         links[target] = (
-            responsive,
-            responsive.replace("missing-ci-responsive.svg", "qualified-ci-responsive.svg"),
+            media_markup,
+            media_markup.replace("missing-ci-responsive.svg", "qualified-ci-responsive.svg"),
         )
     broken, corrected = links[target]
     original = source.read_text()
@@ -3246,7 +3363,7 @@ def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
         "UV_NO_SYNC": "1",
     }
     for link, expected in ((broken, False), (corrected, True)):
-        markup = link if "srcset" in target else f'<a href="{link}">Local HTML link</a>'
+        markup = link if media else f'<a href="{link}">Local HTML link</a>'
         source.write_text(original + "\n" + markup + "\n")
         built = subprocess.run(
             [sys.executable, "-m", "mkdocs", "build", "--strict"],

@@ -91,6 +91,8 @@ class _PythonBlocks(HTMLParser):
         )
         if link := values.get(attribute):
             self.links.append(link)
+        if tag == "video" and (poster := values.get("poster")):
+            self.links.append(poster)
         responsive = (
             "srcset" if tag in {"img", "source"} else "imagesrcset" if tag == "link" else ""
         )

@@ -130,6 +130,18 @@ def freeze_requirements(
     destination.write_text(inventory, encoding="utf-8")
 
 
+def _record_build_inventory(destination: Path, environment: str) -> None:
+    status, diagnostic = 0, ""
+    try:
+        freeze_requirements(destination, environment)
+    except (subprocess.CalledProcessError, OSError) as error:
+        status = error.returncode if isinstance(error, subprocess.CalledProcessError) else 2
+        diagnostic = f"{error}\n"
+        print(f"Build inventory failed: {destination}: {error}", file=sys.stderr)
+    destination.with_suffix(".stderr").write_text(diagnostic, encoding="utf-8")
+    destination.with_suffix(".status").write_text(f"{status}\n", encoding="utf-8", newline="\n")
+
+
 def _install_build_requirements(
     source: Path, environment: str, requirements: Path, target: str
 ) -> None:
@@ -138,7 +150,7 @@ def _install_build_requirements(
     requirements.write_text("\n".join(["pyproject-hooks", *declared]) + "\n")
     install = ["uv", "pip", "install", "--python", environment, "-r", str(requirements)]
     subprocess.run(install, check=True)
-    freeze_requirements(
+    _record_build_inventory(
         requirements.with_name(f"build-{target}-hook-requirements.txt"), environment
     )
     hook_requirements = requirements.with_name(f"build-{target}-requirements.json")
@@ -171,18 +183,27 @@ def _install_build_requirements(
 
 
 def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None:
-    """Build and audit the actual environment, including PEP 517 hook requirements."""
+    """Build artifacts and retain phase-specific build dependency inventories."""
     candidate_dir = candidate_dir.resolve()
     candidate_dir.mkdir(parents=True, exist_ok=True)
     source = Path.cwd()
+    targets = ("wheel",) if wheel_only else ("sdist", "wheel")
+    for target in targets:
+        profile = "build-sdist" if target == "sdist" else "build"
+        for name in (profile, f"build-{target}-hook"):
+            inventory = candidate_dir / f"{name}-requirements.txt"
+            inventory.with_suffix(".stderr").write_text(
+                "Build inventory has not been produced for this attempt.\n", encoding="utf-8"
+            )
+            inventory.with_suffix(".status").write_text("2\n", encoding="utf-8", newline="\n")
     with tempfile.TemporaryDirectory(prefix=".venv-build-", dir=candidate_dir.parent) as directory:
-        for target in ("wheel",) if wheel_only else ("sdist", "wheel"):
+        for target in targets:
             environment = str(Path(directory) / target)
             profile = "build-sdist" if target == "sdist" else "build"
             requirements = candidate_dir / f"{profile}-requirements.in"
             subprocess.run(["uv", "venv", "--python", python, environment], check=True)
-            _install_build_requirements(source, environment, requirements, target)
             try:
+                _install_build_requirements(source, environment, requirements, target)
                 subprocess.run(
                     [
                         "uv",
@@ -198,7 +219,7 @@ def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None
                     check=True,
                 )
             finally:
-                freeze_requirements(candidate_dir / f"{profile}-requirements.txt", environment)
+                _record_build_inventory(candidate_dir / f"{profile}-requirements.txt", environment)
             if target == "sdist":
                 (sdist,) = (candidate_dir / "dist").glob("*.tar.gz")
                 extracted = Path(directory) / "source"

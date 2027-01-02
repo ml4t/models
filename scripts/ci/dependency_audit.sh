@@ -100,8 +100,20 @@ if [[ "${1:-}" == --strict ]]; then
   exit 0
 fi
 
+copy_build_inventory() {
+  local source=$1 destination=$2
+  if [[ ! -f "${source%.txt}.status" || "$(cat "${source%.txt}.status")" != 0 ]]; then
+    printf 'Missing or failed build inventory: %s\n' "$source" >&2
+    if [[ -f "${source%.txt}.stderr" ]]; then cat "${source%.txt}.stderr" >&2; fi
+    return 2
+  fi
+  cp "$source" "$destination"
+}
+
 if [[ "${1:-}" == --build || "${1:-}" == --test-tools ]]; then
+  copy_inventory="cp"
   if [[ "$1" == --build ]]; then
+    copy_inventory="copy_build_inventory"
     [[ "$#" == 2 || "$#" == 3 && "$3" == sdist ]] || {
       printf 'Build auditing accepts a directory and optional sdist phase\n' >&2
       exit 2
@@ -120,7 +132,7 @@ if [[ "${1:-}" == --build || "${1:-}" == --test-tools ]]; then
   status=0
   for profile in "${profiles[@]}"; do
     result=0
-    record_resolution "$profile" cp "$2/$profile-requirements.txt" \
+    record_resolution "$profile" "$copy_inventory" "$2/$profile-requirements.txt" \
       "audit-reports/$profile-requirements.txt" || result=$?
     if [[ "$result" == 0 ]]; then
       scan "$profile" "audit-reports/$profile-requirements.txt" || result=$?
