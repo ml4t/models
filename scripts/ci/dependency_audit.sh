@@ -150,11 +150,12 @@ resolve_contributor() {
 }
 
 resolve_base() (
-  local profile=$1 project=$2 extra=${3:-} directory requirements
+  local profile=$1 project=$2 extra=${3:-} directory requirements cache
   requirements="$PWD/audit-reports/$profile-requirements.txt"
   directory="$(new_audit_directory)" || return "$?"
   trap 'rm -rf -- "$directory"' EXIT
   git -C "$project" archive "$BASE_SHA" | tar -x -C "$directory" || return "$?"
+  cache="$(mktemp -d "$directory/resolver-cache.XXXXXX")" || return "$?"
   if [[ -z "$extra" ]]; then
     trusted_uv --directory "$directory" export --frozen --no-default-groups --group dev --extra docs \
       --no-emit-project --no-hashes --no-header --no-annotate --output-file "$requirements"
@@ -167,7 +168,7 @@ project = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["project"
 if {"dependencies", "optional-dependencies"}.intersection(project.get("dynamic", [])):
     raise ValueError("Trusted-base dependency auditing requires static dependency metadata")
 PYTHON
-    trusted_uv --directory "$directory" pip compile "$directory/pyproject.toml" --extra "$extra" \
+    trusted_uv --cache-dir "$cache" --directory "$directory" pip compile "$directory/pyproject.toml" --extra "$extra" \
       --no-build --no-sources --default-index https://pypi.org/simple --index-strategy first-index \
       --resolution highest --upgrade --python "$UV_PYTHON" --no-annotate --no-header \
       --output-file "$requirements"

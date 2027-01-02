@@ -162,6 +162,20 @@ def _inventory(python: Path, destination: Path, *, include: tuple[str, ...] = ()
     )
 
 
+def _install(python: Path, requirements: list[str]) -> None:
+    _run(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("candidate.py")),
+            "install",
+            "--python",
+            str(python),
+            "--",
+            *requirements,
+        ]
+    )
+
+
 def test_wheel(
     candidate_dir: Path, python_version: str, mode: str, *, audit_dir: Path | None = None
 ) -> None:
@@ -215,25 +229,29 @@ def _core_quickstarts(root: Path, wheel: Path, python: Path | None, audit_dir: P
         else root / "test-tools-renderer-requirements.txt"
     )
     try:
-        _run(["uv", "pip", "install", "--python", str(renderer), f"{wheel}[docs]"])
+        _install(renderer, [f"{wheel}[docs]"])
     finally:
         try:
             _inventory(renderer, renderer_inventory)
         except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
             failure = failure or error
             print(f"renderer inventory failed: {error}", file=sys.stderr)
-    _run(
-        [
-            str(renderer),
-            "-I",
-            script,
-            "--readme",
-            str(Path("README.md").resolve()),
-            "--write-blocks",
-            str(blocks),
-        ]
-    )
-    if python is not None:
+    try:
+        _run(
+            [
+                str(renderer),
+                "-I",
+                script,
+                "--readme",
+                str(Path("README.md").resolve()),
+                "--write-blocks",
+                str(blocks),
+            ]
+        )
+    except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+        failure = failure or error
+        print(f"quickstart extraction failed: {error}", file=sys.stderr)
+    if python is not None and blocks.exists():
         _run([str(python), "-I", script, "--blocks", str(blocks)])
     if failure is not None:
         raise failure
@@ -246,7 +264,7 @@ def _test_profile(
     requirement = str(wheel) if mode == "core" else f"{wheel}[{extra}]"
     try:
         python = _new_venv(root, mode, python_version)
-        _run(["uv", "pip", "install", "--python", str(python), requirement])
+        _install(python, [requirement])
     except (subprocess.CalledProcessError, RuntimeError, OSError):
         if mode == "core":
             try:
@@ -273,17 +291,13 @@ def _test_profile(
             quickstart_failure = error
             print(f"core quickstart failed: {error}", file=sys.stderr)
     tools = ["pytest>=9.0.3", *(["pytest-cov>=5.0.0"] if mode == "full" else []), "ty>=0.0.32"]
-    _run(
+    _install(
+        python,
         [
-            "uv",
-            "pip",
-            "install",
-            "--python",
-            str(python),
             *(["--constraint", str(runtime_inventory)] if inventory_failure is None else []),
             *tools,
             *([f"{wheel}[docs]"] if mode == "full" else []),
-        ]
+        ],
     )
     try:
         tested_inventory = root / f"tested-{extra}-requirements.txt"

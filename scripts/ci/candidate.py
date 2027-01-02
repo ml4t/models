@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import runpy
 import subprocess
 import sys
@@ -142,14 +143,47 @@ def _record_build_inventory(destination: Path, environment: str) -> None:
     destination.with_suffix(".status").write_text(f"{status}\n", encoding="utf-8", newline="\n")
 
 
+def install_requirements(python: str, requirements: list[str]) -> None:
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("UV_", "PIP_", "PYTHON"))
+    }
+    with tempfile.TemporaryDirectory(prefix=".ci-resolver-", dir=Path.cwd()) as directory:
+        subprocess.run(
+            [
+                "uv",
+                "--no-config",
+                "--cache-dir",
+                directory,
+                "pip",
+                "install",
+                "--python",
+                python,
+                "--no-build",
+                "--no-sources",
+                "--default-index",
+                "https://pypi.org/simple",
+                "--index-strategy",
+                "first-index",
+                "--resolution",
+                "highest",
+                "--upgrade",
+                *requirements,
+            ],
+            env=environment,
+            check=True,
+        )
+
+
 def _install_build_requirements(
     source: Path, environment: str, requirements: Path, target: str
 ) -> None:
     metadata = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))
     declared = metadata["build-system"]["requires"]
     requirements.write_text("\n".join(["pyproject-hooks", *declared]) + "\n")
-    install = ["uv", "pip", "install", "--python", environment, "-r", str(requirements)]
-    subprocess.run(install, check=True)
+    install = ["-r", str(requirements)]
+    install_requirements(environment, install)
     _record_build_inventory(
         requirements.with_name(f"build-{target}-hook-requirements.txt"), environment
     )
@@ -179,7 +213,7 @@ def _install_build_requirements(
     )
     additional = json.loads(hook_requirements.read_text(encoding="utf-8"))
     requirements.write_text(requirements.read_text(encoding="utf-8") + "\n".join(additional) + "\n")
-    subprocess.run(install, check=True)
+    install_requirements(environment, install)
 
 
 def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None:
@@ -431,6 +465,10 @@ def _parser() -> argparse.ArgumentParser:
     build_parser.add_argument("--python", default=sys.executable)
     build_parser.add_argument("--wheel", action="store_true")
 
+    install_parser = subparsers.add_parser("install")
+    install_parser.add_argument("--python", required=True)
+    install_parser.add_argument("requirements", nargs=argparse.REMAINDER)
+
     inventory_parser = subparsers.add_parser("inventory")
     inventory_parser.add_argument("destination", type=Path)
     inventory_parser.add_argument("--python", required=True)
@@ -464,6 +502,13 @@ def main() -> None:
     args = _parser().parse_args()
     if args.command == "build":
         build(args.candidate_dir, args.python, wheel_only=args.wheel)
+    elif args.command == "install":
+        requirements = args.requirements
+        if requirements[:1] == ["--"]:
+            requirements = requirements[1:]
+        if not requirements:
+            raise ValueError("At least one install requirement is required")
+        install_requirements(args.python, requirements)
     elif args.command == "inventory":
         freeze_requirements(
             args.destination,

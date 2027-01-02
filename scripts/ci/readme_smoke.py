@@ -174,6 +174,12 @@ def _rst_tree(path: Path):
 
 
 def _document_links(path: Path, config_file: Path) -> tuple[list[str], set[str]]:
+    if path.suffix.lower() == ".svg":
+        from xml.etree import ElementTree
+
+        return [], {
+            identifier for node in ElementTree.parse(path).iter() if (identifier := node.get("id"))
+        }
     if path.suffix == ".rst":
         from docutils import nodes
 
@@ -236,7 +242,7 @@ def check_documentation_links(root: Path, *, site: Path | None = None) -> None:
         generated = site is not None and path.is_relative_to(site)
         boundary = root
         page_url = ""
-        suffixes = {".md", ".rst", ".html"}
+        suffixes = {".md", ".rst", ".html", ".svg"}
         if generated:
             assert site is not None
             boundary = site
@@ -244,7 +250,7 @@ def check_documentation_links(root: Path, *, site: Path | None = None) -> None:
             if path.name == "index.html":
                 relative = relative.removesuffix("index.html")
             page_url = urljoin(site_url, relative)
-            suffixes = {".html"}
+            suffixes = {".html", ".svg"}
         for link in rendered[path][0]:
             if generated:
                 assert site is not None
@@ -413,30 +419,38 @@ def main() -> None:
     elif args.write_blocks:
         from importlib.metadata import version
 
-        blocks = extract_quick_start(
-            args.readme.read_text(encoding="utf-8"), config_file=args.readme.parent / "mkdocs.yml"
-        )
+        args.write_blocks.unlink(missing_ok=True)
         quickstart = args.quickstart or args.readme.parent / "docs/getting-started/quickstart.md"
-        site_blocks = extract_python_blocks(
-            quickstart.read_text(encoding="utf-8"), config_file=args.readme.parent / "mkdocs.yml"
-        )
-        if not site_blocks:
-            raise ValueError("Site Quickstart has no Python example")
+        examples = []
+        failures = []
+        for path, extract in (
+            (args.readme, extract_quick_start),
+            (quickstart, extract_python_blocks),
+        ):
+            try:
+                blocks = extract(
+                    path.read_text(encoding="utf-8"), config_file=args.readme.parent / "mkdocs.yml"
+                )
+                if not blocks:
+                    raise ValueError("Quickstart has no Python example")
+                examples.append({"path": str(path), "blocks": blocks})
+            except Exception as error:
+                failures.append(f"{path}: {type(error).__name__}: {error}")
         args.write_blocks.write_text(
             json.dumps(
                 {
                     "version": version("ml4t-models"),
-                    "examples": [
-                        {"path": str(args.readme), "blocks": blocks},
-                        {"path": str(quickstart), "blocks": site_blocks},
-                    ],
+                    "examples": examples,
+                    "errors": failures,
                 }
             ),
             encoding="utf-8",
         )
+        if failures:
+            raise ExceptionGroup("Quickstart extraction failed", [ValueError(x) for x in failures])
     elif args.blocks:
         payload = json.loads(args.blocks.read_text(encoding="utf-8"))
-        failures = []
+        failures: list[Exception] = [ValueError(error) for error in payload.get("errors", [])]
         for example in payload["examples"]:
             try:
                 execute_isolated(

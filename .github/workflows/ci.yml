@@ -250,9 +250,14 @@ jobs:
       - name: Execute quickstart examples
         if: ${{ !cancelled() && steps.docs-dependencies.outcome == 'success' }}
         run: |
-          uv run python scripts/ci/readme_smoke.py --write-blocks readme-blocks.json
-          uv run --isolated --no-project --python 3.12 --with . \
-            python -I scripts/ci/readme_smoke.py --blocks readme-blocks.json
+          status=0
+          rm -f readme-blocks.json
+          uv run python scripts/ci/readme_smoke.py --write-blocks readme-blocks.json || status=$?
+          if [[ -f readme-blocks.json ]]; then
+            uv run --isolated --no-project --python 3.12 --with . \
+              python -I scripts/ci/readme_smoke.py --blocks readme-blocks.json || status=$?
+          fi
+          exit "$status"
 
       - name: Execute documentation examples
         if: ${{ !cancelled() && steps.docs-dependencies.outcome == 'success' }}
@@ -790,7 +795,7 @@ jobs:
           bash scripts/ci/dependency_audit.sh --resolve runtime bash -e -c '
             wheel="$(find candidate/dist -name "*.whl" -print -quit)"
             uv venv .mps-venv --python "$1"
-            uv pip install --python .mps-venv "${wheel}[all]"
+            python scripts/ci/candidate.py install --python .mps-venv -- "${wheel}[all]"
           ' resolve "${{ steps.setup-python.outputs.python-path }}"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -933,7 +938,7 @@ jobs:
           bash scripts/ci/dependency_audit.sh --resolve runtime bash -e -c '
             wheel="$(find candidate/dist -name "*.whl" -print -quit)"
             uv venv .cuda-venv --python "$1"
-            uv pip install --python .cuda-venv "${wheel}[all]"
+            python scripts/ci/candidate.py install --python .cuda-venv -- "${wheel}[all]"
           ' resolve "${{ steps.setup-python.outputs.python-path }}"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

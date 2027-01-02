@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -187,7 +188,7 @@ def test_published_install_verification_retries_index_propagation(
 
 def test_readme_quick_start_is_an_executable_installed_package_contract() -> None:
     readme = ROOT / "README.md"
-    readme_smoke.run(readme, __version__)
+    readme_smoke.execute_isolated(readme_smoke.run, readme, __version__)
 
 
 def test_deployed_docs_default_retry_window_is_four_minutes(
@@ -625,6 +626,51 @@ def _stage_canonical_build_inputs(directory):
         shutil.copy2(path, destination / path.name)
 
 
+def test_build_requirements_cannot_hide_a_nested_source_build_environment(tmp_path):
+    _build_phase_project(tmp_path, True)
+    dependency = tmp_path / "nested-source"
+    dependency.mkdir()
+    marker = tmp_path / "nested-backend-executed"
+    (dependency / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["hatchling", "idna==3.10"]\n'
+        'build-backend="hatchling.build"\n'
+        '[project]\nname="ci-nested-build-probe"\nversion="0.0.1"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["probe"]\n'
+        '[tool.hatch.build.hooks.custom]\npath="hatch_build.py"\n'
+    )
+    (dependency / "probe").mkdir()
+    (dependency / "probe/__init__.py").write_text("")
+    (dependency / "hatch_build.py").write_text(
+        "from importlib.metadata import version\n"
+        "from pathlib import Path\n"
+        "from hatchling.builders.hooks.plugin.interface import BuildHookInterface\n"
+        "class CustomBuildHook(BuildHookInterface):\n"
+        "    def initialize(self, version_name, build_data):\n"
+        f"        Path({str(marker)!r}).write_text(version('idna'))\n"
+    )
+    project = tmp_path / "pyproject.toml"
+    original = project.read_text()
+    reference = f"ci-nested-build-probe @ {dependency.as_uri()}"
+    project.write_text(
+        original.replace(
+            'requires=["hatchling"]', f'requires=["hatchling", {json.dumps(reference)}]'
+        )
+    )
+    command = [sys.executable, "scripts/ci/candidate.py", "build", "candidate"]
+    rejected = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    (tmp_path / "nested-build.stdout").write_text(rejected.stdout)
+    (tmp_path / "nested-build.stderr").write_text(rejected.stderr)
+    if marker.exists():
+        assert marker.read_text() == "3.10"
+        inventories = list((tmp_path / "candidate").glob("build*-requirements.txt"))
+        assert inventories and all("idna==" not in path.read_text() for path in inventories)
+    assert not marker.exists(), "build backend ran in an unreported nested dependency environment"
+    assert rejected.returncode != 0, rejected.stdout + rejected.stderr
+    project.write_text(original)
+    restored = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert restored.returncode == 0, restored.stdout + restored.stderr
+
+
 @pytest.mark.parametrize(
     ("native", "profile"),
     [
@@ -948,8 +994,9 @@ def test_quickstart_failure_cannot_suppress_broader_guide_diagnostics(
     assert accepted.returncode == 0, accepted.stdout + accepted.stderr
 
 
+@pytest.mark.parametrize("failure", ["execute", "extract"])
 def test_failed_readme_keeps_site_quickstart_in_the_core_only_environment(
-    documentation_job_inputs, bash_executable
+    documentation_job_inputs, bash_executable, failure
 ):
     directory = documentation_job_inputs
     readme = directory / "README.md"
@@ -959,6 +1006,8 @@ def test_failed_readme_keeps_site_quickstart_in_the_core_only_environment(
         original_readme.replace(
             "```python\n", "```python\nimport missing_ci_readme_dependency\n", 1
         )
+        if failure == "execute"
+        else original_readme.replace("## Quick Start", "## Removed Quick Start", 1)
     )
     quickstart.write_text(original_quickstart.replace("```python\n", "```python\nimport yaml\n", 1))
     for restored in (False, True):
@@ -969,7 +1018,8 @@ def test_failed_readme_keeps_site_quickstart_in_the_core_only_environment(
         (directory / f"isolated-quickstarts-{restored}.stderr").write_text(result.stderr)
         assert result.returncode != 0
         if not restored:
-            assert "missing_ci_readme_dependency" in result.stdout + result.stderr
+            expected = "missing_ci_readme_dependency" if failure == "execute" else "no Quick Start"
+            assert expected in result.stdout + result.stderr
         assert "No module named 'yaml'" in result.stdout + result.stderr, (
             "README failure suppressed the site's independent core dependency check"
         )
@@ -998,6 +1048,35 @@ def test_console_fence_without_runnable_examples_cannot_qualify_a_quickstart(
         ">>> from ml4t.models import PCAConfig\n>>> PCAConfig(n_factors=1).n_factors\n1\n"
     )
     accepted = _run_documentation_job(documentation_job_inputs, bash_executable, core_only=True)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+
+
+def test_readme_process_environment_cannot_supply_another_guides_input(
+    documentation_job_inputs, bash_executable
+):
+    directory = documentation_job_inputs
+    readme = directory / "README.md"
+    readme.write_text(
+        readme.read_text().replace(
+            "```python\n",
+            "```python\nimport os\nos.environ['ML4T_DOCUMENT_INPUT'] = 'readme-only'\n",
+            1,
+        )
+    )
+    guide = directory / "docs/getting-started/environment-input.md"
+    example = "import os\nassert os.environ['ML4T_DOCUMENT_INPUT'] == 'readme-only'\n"
+    guide.write_text("```python\n" + example + "```\n")
+    rejected = _run_documentation_job(directory, bash_executable)
+    (directory / "page-environment-failed.stdout").write_text(rejected.stdout)
+    (directory / "page-environment-failed.stderr").write_text(rejected.stderr)
+    assert rejected.returncode != 0, "README process state made an independent guide pass"
+    assert "ML4T_DOCUMENT_INPUT" in rejected.stdout + rejected.stderr
+    guide.write_text(
+        "```python\nimport os\nos.environ['ML4T_DOCUMENT_INPUT'] = 'readme-only'\n"
+        + example
+        + "```\n"
+    )
+    accepted = _run_documentation_job(directory, bash_executable)
     assert accepted.returncode == 0, accepted.stdout + accepted.stderr
 
 
@@ -1308,7 +1387,9 @@ def test_documented_pipeline_composition_executes() -> None:
     )
     assert sources, "Pipeline guide must contain an executable Python example"
     namespace = {"__name__": "__main__"}
-    readme_smoke.execute_blocks(sources, namespace, filename=str(path))
+    readme_smoke.execute_isolated(
+        readme_smoke.execute_blocks, sources, namespace, filename=str(path)
+    )
 
 
 def test_documented_markdown_examples_execute() -> None:
@@ -3273,7 +3354,7 @@ def test_develop_audit_baseline_stays_pinned_when_main_advances(tmp_path, bash_e
     assert retained.read_text().strip() == first
 
 
-@pytest.mark.parametrize("failure", ["install", "render", "execute"])
+@pytest.mark.parametrize("failure", ["install", "render", "execute", "extract"])
 def test_core_contracts_and_typing_survive_a_failed_quickstart(candidate_dir, tmp_path, failure):
     from scripts.ci import candidate
 
@@ -3299,7 +3380,8 @@ def test_core_contracts_and_typing_survive_a_failed_quickstart(candidate_dir, tm
     project = tmp_path / "pyproject.toml"
     readme = tmp_path / "README.md"
     config = tmp_path / "mkdocs.yml"
-    originals = {path: path.read_text() for path in (project, readme, config)}
+    quickstart = tmp_path / "docs/getting-started/quickstart.md"
+    originals = {path: path.read_text() for path in (project, readme, config, quickstart)}
     settings = {**os.environ, "UV_PYTHON": sys.executable}
 
     def build():
@@ -3330,6 +3412,11 @@ def test_core_contracts_and_typing_survive_a_failed_quickstart(candidate_dir, tm
                 "markdown_extensions:", "markdown_extensions:\n  - missing_ci_renderer_extension", 1
             )
         )
+    elif failure == "extract":
+        readme.write_text(originals[readme].replace("## Quick Start", "## Removed Quick Start", 1))
+        quickstart.write_text(
+            originals[quickstart].replace("```python\n", "```python\nimport yaml\n", 1)
+        )
     else:
         readme.write_text(
             originals[readme].replace(
@@ -3353,6 +3440,10 @@ def test_core_contracts_and_typing_survive_a_failed_quickstart(candidate_dir, tm
     assert result.returncode != 0, "a broken quickstart must remain blocking"
     assert marker.is_file(), "quickstart failure suppressed core API contracts"
     assert types_marker.is_file(), "quickstart failure suppressed consumer typing"
+    if failure == "extract":
+        assert "No module named 'yaml'" in result.stdout + result.stderr, (
+            "README extraction failure suppressed the installed core site example"
+        )
     for path, contents in originals.items():
         path.write_text(contents)
     if failure == "install":
@@ -3571,6 +3662,148 @@ def test_optional_baseline_dependency_metadata_never_runs_a_source_backend(
     assert restored.returncode == 0, restored.stdout + restored.stderr
 
 
+def _resolver_distribution(directory, name, version, dependencies=()):
+    source = directory / f"{name}-{version}"
+    source.mkdir(parents=True)
+    metadata = (
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\nProvides-Extra: all\n"
+        + "".join(f"Requires-Dist: {value}\n" for value in dependencies)
+        + "\n"
+    )
+    (source / "pyproject.toml").write_text(
+        '[build-system]\nrequires=[]\nbuild-backend="backend"\nbackend-path=["."]\n'
+        f'[project]\nname="{name}"\nversion="{version}"\n'
+    )
+    (source / "backend.py").write_text(
+        "from pathlib import Path\nfrom zipfile import ZipFile\n"
+        f"metadata = {metadata!r}\n"
+        f"dist_info = {f'{name}-{version}.dist-info'!r}\n"
+        "def prepare_metadata_for_build_wheel(directory, config_settings=None):\n"
+        "    target = Path(directory) / dist_info\n"
+        "    target.mkdir(exist_ok=True)\n"
+        "    (target / 'METADATA').write_text(metadata)\n"
+        "    return dist_info\n"
+        "def build_wheel(directory, config_settings=None, metadata_directory=None):\n"
+        f"    filename = {f'{name}-{version}-py3-none-any.whl'!r}\n"
+        "    with ZipFile(Path(directory) / filename, 'w') as wheel:\n"
+        "        wheel.writestr(dist_info + '/METADATA', metadata)\n"
+        "        wheel.writestr(dist_info + '/WHEEL', "
+        "'Wheel-Version: 1.0\\nGenerator: ci-resolver-probe\\nRoot-Is-Purelib: true\\n'"
+        " + 'Tag: py3-none-any\\n')\n"
+        "        wheel.writestr(dist_info + '/RECORD', '')\n"
+        "    return filename\n"
+    )
+    return source
+
+
+@pytest.mark.parametrize("warm_cache", [False, True])
+def test_optional_candidate_and_baseline_use_the_same_wheel_eligibility(
+    tmp_path, bash_executable, pinned_dependency_audit, warm_cache
+):
+    from scripts.ci import candidate
+
+    _copy_audit_inputs(None, tmp_path)
+    index = tmp_path / "index/ci-eligibility-probe"
+    index.mkdir(parents=True)
+    old = _resolver_distribution(tmp_path, "ci_eligibility_probe", "1.0")
+    old_wheel = runpy.run_path(str(old / "backend.py"))["build_wheel"](index)
+    new = _resolver_distribution(tmp_path, "ci_eligibility_probe", "2.0")
+    source = index / "ci_eligibility_probe-2.0.tar.gz"
+    with tarfile.open(source, "w:gz") as archive:
+        archive.add(new, arcname=new.name)
+    (index / "index.html").write_text(
+        f'<a href="{old_wheel}">{old_wheel}</a>\n<a href="{source.name}">{source.name}</a>\n'
+    )
+    index_url = index.parent.as_uri()
+    package = _resolver_distribution(tmp_path, "ml4t_models", "0.0.0", ["ci-eligibility-probe>=1"])
+    dist = tmp_path / "candidate/dist"
+    dist.mkdir(parents=True)
+    runpy.run_path(str(package / "backend.py"))["build_wheel"](dist)
+    baseline = tmp_path / ".audit-base"
+    baseline.mkdir()
+    (baseline / "pyproject.toml").write_text(
+        '[project]\nname="ml4t-models"\nversion="0.0.0"\n'
+        'dependencies=["ci-eligibility-probe>=1"]\n[project.optional-dependencies]\nall=[]\n'
+    )
+    script = tmp_path / "scripts/ci/dependency_audit.sh"
+    before, resolve, after = script.read_text().partition("resolve_base() (")
+    resolve, end, after = after.partition("\nresolve() {")
+    script.write_text(
+        before
+        + "resolve_base() ("
+        + resolve.replace("https://pypi.org/simple", index_url)
+        + end
+        + after
+    )
+    helper = tmp_path / "scripts/ci/candidate.py"
+    helper.write_text(helper.read_text().replace("https://pypi.org/simple", index_url))
+    jobs = _workflow("ci.yml")["jobs"]
+    install = next(
+        step for step in jobs["mps-smoke"]["steps"] if step.get("name") == "Install candidate"
+    )
+    install["run"] = install["run"].replace(
+        "uv pip install", f"uv pip install --default-index {shlex.quote(index_url)}"
+    )
+    settings = {
+        **os.environ,
+        "UV_PYTHON": sys.executable,
+        "BASE_SHA": _commit_audit_baseline(baseline),
+        "RELEASE_VERSION": "",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "XDG_CACHE_HOME": str(tmp_path / "shared-cache"),
+    }
+    settings.pop("UV_CACHE_DIR", None)
+    if warm_cache:
+        warm = tmp_path / "warm"
+        subprocess.run(
+            ["uv", "venv", str(warm), "--python", sys.executable], env=settings, check=True
+        )
+        subprocess.run(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                str(warm),
+                "--default-index",
+                index_url,
+                "ci-eligibility-probe==2.0",
+            ],
+            env=settings,
+            check=True,
+        )
+    _run_workflow_step(
+        jobs,
+        tmp_path,
+        bash_executable,
+        settings,
+        "mps-smoke",
+        "Install candidate",
+        0,
+        "candidate-wheel-eligibility",
+    )
+    requirements = tmp_path / "audit-reports/runtime-all-requirements.txt"
+    candidate.freeze_requirements(requirements, str(tmp_path / ".mps-venv"), exclude_project=True)
+    result = subprocess.run(
+        [bash_executable, str(script), "--optional", "runtime-all", str(requirements)],
+        cwd=tmp_path,
+        env=settings,
+        capture_output=True,
+        text=True,
+    )
+    (tmp_path / "baseline-wheel-eligibility.stdout").write_text(result.stdout)
+    (tmp_path / "baseline-wheel-eligibility.stderr").write_text(result.stderr)
+    base = tmp_path / "audit-reports/runtime-all-base-requirements.txt"
+    assert base.exists(), result.stdout + result.stderr
+    assert requirements.read_text() == base.read_text(), (
+        "candidate and baseline resolve different versions under the same declared requirements: "
+        + requirements.read_text()
+        + " versus "
+        + base.read_text()
+    )
+    assert "ci-eligibility-probe==1.0" in requirements.read_text()
+
+
 @pytest.mark.parametrize("cross_page", [False, True])
 def test_strict_docs_rejects_a_missing_site_anchor(documentation_job_inputs, cross_page):
     source = documentation_job_inputs / "docs/user-guide/index.md"
@@ -3611,6 +3844,7 @@ def test_strict_docs_rejects_a_missing_site_anchor(documentation_job_inputs, cro
         "embed-src",
         "svg-use",
         "svg-xlink",
+        "svg-fragment",
         "svg-image",
         "svg-image-xlink",
         "svg-feimage",
@@ -3645,6 +3879,7 @@ def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
         "embed-src",
         "svg-use",
         "svg-xlink",
+        "svg-fragment",
         "svg-image",
         "svg-image-xlink",
         "svg-feimage",
@@ -3670,6 +3905,7 @@ def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
             "embed-src": f'<embed src="{missing}" type="image/svg+xml">',
             "svg-use": f'<svg><use href="{missing}#qualified-icon"></use></svg>',
             "svg-xlink": f'<svg xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="{missing}#qualified-icon"></use></svg>',
+            "svg-fragment": f'<svg><use href="{fallback}#missing-ci-symbol"></use></svg>',
             "svg-image": f'<svg><image href="{missing}"></image></svg>',
             "svg-image-xlink": f'<svg xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="{missing}"></image></svg>',
             "svg-feimage": f'<svg><filter id="image-filter"><feImage href="{missing}"></feImage></filter></svg>',
@@ -3677,7 +3913,9 @@ def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
         }[target]
         links[target] = (
             media_markup,
-            media_markup.replace("missing-ci-responsive.svg", "qualified-ci-responsive.svg"),
+            media_markup.replace(
+                "missing-ci-responsive.svg", "qualified-ci-responsive.svg"
+            ).replace("missing-ci-symbol", "qualified-icon"),
         )
     broken, corrected = links[target]
     original = source.read_text()
