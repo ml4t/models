@@ -199,8 +199,12 @@ def test_wheel(
 
 
 def _core_quickstarts(root: Path, wheel: Path, python: Path, audit_dir: Path | None) -> None:
-    inventory_failure = None
-    _core_smoke(python)
+    failure = None
+    try:
+        _core_smoke(python)
+    except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+        failure = error
+        print(f"core smoke failed: {error}", file=sys.stderr)
     blocks = root / "readme-blocks.json"
     script = str(Path(__file__).with_name("readme_smoke.py").resolve())
     renderer = _new_venv(root, "renderer", "3.12")
@@ -215,7 +219,7 @@ def _core_quickstarts(root: Path, wheel: Path, python: Path, audit_dir: Path | N
         try:
             _inventory(renderer, renderer_inventory)
         except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
-            inventory_failure = inventory_failure or error
+            failure = failure or error
             print(f"renderer inventory failed: {error}", file=sys.stderr)
     _run(
         [
@@ -229,8 +233,8 @@ def _core_quickstarts(root: Path, wheel: Path, python: Path, audit_dir: Path | N
         ]
     )
     _run([str(python), "-I", script, "--blocks", str(blocks)])
-    if inventory_failure is not None:
-        raise inventory_failure
+    if failure is not None:
+        raise failure
 
 
 def _test_profile(

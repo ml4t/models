@@ -2820,6 +2820,66 @@ def test_installed_renderer_dependencies_cannot_escape_strict_auditing(
         assert (tmp_path / "audit-reports/test-tools-core.status").read_text().strip() == "0"
 
 
+def test_core_smoke_failure_cannot_suppress_the_renderer_dependency_audit(
+    tmp_path, bash_executable, pinned_dependency_audit
+):
+    _copy_source_and_installed_inputs(None, tmp_path)
+    marker = tmp_path / "src/ml4t/models/py.typed"
+    original = marker.read_bytes()
+    settings = {**os.environ, "UV_PYTHON": sys.executable}
+    command = [
+        sys.executable,
+        "scripts/ci/test_wheel.py",
+        "candidate",
+        "--python-version",
+        sys.executable,
+        "--mode",
+        "core",
+        "--audit-dir",
+        "audit-reports",
+    ]
+    for missing in (True, False):
+        if missing:
+            marker.unlink()
+        else:
+            marker.write_bytes(original)
+        subprocess.run(
+            [sys.executable, "scripts/ci/candidate.py", "build", "candidate"],
+            cwd=tmp_path,
+            env=settings,
+            check=True,
+        )
+        result = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+        label = "missing-marker" if missing else "restored-marker"
+        (tmp_path / f"core-smoke-{label}.stdout").write_text(result.stdout)
+        (tmp_path / f"core-smoke-{label}.stderr").write_text(result.stderr)
+        assert (result.returncode != 0) == missing, result.stdout + result.stderr
+        if missing:
+            assert "AssertionError" in result.stderr, result.stderr
+        inventory = tmp_path / "audit-reports/tooling/test-tools-renderer-requirements.txt"
+        assert inventory.is_file(), "core smoke failure suppressed the renderer inventory"
+        assert "mkdocs==" in inventory.read_text().lower()
+        audit = subprocess.run(
+            [
+                bash_executable,
+                "scripts/ci/dependency_audit.sh",
+                "--test-tools",
+                "audit-reports/tooling",
+                "core",
+            ],
+            cwd=tmp_path,
+            env=settings,
+            capture_output=True,
+            text=True,
+        )
+        (tmp_path / f"core-smoke-audit-{label}.stdout").write_text(audit.stdout)
+        (tmp_path / f"core-smoke-audit-{label}.stderr").write_text(audit.stderr)
+        assert audit.returncode == 0, audit.stdout + audit.stderr
+        reports = tmp_path / "audit-reports"
+        assert (reports / "test-tools-renderer.status").read_text().strip() == "0"
+        assert json.loads((reports / "test-tools-renderer.json").read_text())["dependencies"]
+
+
 def test_tooling_audit_includes_a_dependency_already_installed_by_optional_runtime(
     tmp_path, bash_executable, pinned_dependency_audit
 ):
@@ -3304,6 +3364,8 @@ def test_strict_docs_rejects_a_missing_site_anchor(documentation_job_inputs, cro
         "plain-srcset",
         "preload-srcset",
         "video-poster",
+        "object-data",
+        "embed-src",
     ],
 )
 def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
@@ -3328,7 +3390,7 @@ def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
             "https://www.ml4trading.io/docs/models/getting-started/quickstart/",
         ),
     }
-    media = "srcset" in target or target == "video-poster"
+    media = "srcset" in target or target in {"video-poster", "object-data", "embed-src"}
     if media:
         images = directory / "docs/images"
         images.mkdir(exist_ok=True)
@@ -3344,6 +3406,8 @@ def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
             "plain-srcset": f'<img src="{fallback}" srcset="{fallback}, {missing}">',
             "preload-srcset": f'<link rel="preload" as="image" href="{fallback}" imagesrcset="{fallback} 1x, {missing} 2x">',
             "video-poster": f'<video src="{fallback}" poster="{missing}"></video>',
+            "object-data": f'<object data="{missing}" type="image/svg+xml"></object>',
+            "embed-src": f'<embed src="{missing}" type="image/svg+xml">',
         }[target]
         links[target] = (
             media_markup,

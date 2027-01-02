@@ -86,7 +86,9 @@ class _PythonBlocks(HTMLParser):
             "href"
             if tag in {"a", "area", "link"}
             else "src"
-            if tag in {"img", "script", "iframe", "source", "audio", "video", "track"}
+            if tag in {"img", "script", "iframe", "source", "audio", "video", "track", "embed"}
+            else "data"
+            if tag == "object"
             else ""
         )
         if link := values.get(attribute):
