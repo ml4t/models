@@ -247,12 +247,16 @@ jobs:
             RELEASE_VERSION="$ML4T_DOCS_VERSION" \
             uv run python scripts/ci/verify_docs_deployment.py
 
-      - name: Execute documentation examples
+      - name: Execute quickstart examples
         if: ${{ !cancelled() && steps.docs-dependencies.outcome == 'success' }}
         run: |
           uv run python scripts/ci/readme_smoke.py --write-blocks readme-blocks.json
           uv run --isolated --no-project --python 3.12 --with . \
             python -I scripts/ci/readme_smoke.py --blocks readme-blocks.json
+
+      - name: Execute documentation examples
+        if: ${{ !cancelled() && steps.docs-dependencies.outcome == 'success' }}
+        run: |
           uv run pytest --no-cov -q \
             tests/test_release_workflow.py::test_readme_quick_start_is_an_executable_installed_package_contract \
             tests/test_examples.py::test_documented_quickstart_executes \
@@ -334,7 +338,7 @@ jobs:
           --git-tree "$(git rev-parse 'HEAD^{tree}')"
 
       - name: Verify package metadata
-        if: ${{ !cancelled() && steps.build-checks.outcome == 'success' && steps.canonical-build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build-checks.outcome == 'success' && (steps.canonical-build.outcome == 'success' || steps.canonical-build.outcome == 'failure') }}
         run: uv run --no-project --no-sync --python .candidate-tools python -m twine check candidate/dist/*
 
       - name: Verify candidate manifest

@@ -84,14 +84,17 @@ class _PythonBlocks(HTMLParser):
             self.ids.add(identifier)
         attribute = (
             "href"
-            if tag in {"a", "area", "link"}
+            if tag in {"a", "area", "link", "use", "image", "feimage"}
             else "src"
             if tag in {"img", "script", "iframe", "source", "audio", "video", "track", "embed"}
+            or (tag == "input" and (values.get("type") or "").casefold() == "image")
             else "data"
             if tag == "object"
             else ""
         )
         if link := values.get(attribute):
+            self.links.append(link)
+        if tag in {"a", "use", "image", "feimage"} and (link := values.get("xlink:href")):
             self.links.append(link)
         if tag == "video" and (poster := values.get("poster")):
             self.links.append(poster)

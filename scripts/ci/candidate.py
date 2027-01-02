@@ -183,7 +183,7 @@ def _install_build_requirements(
 
 
 def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None:
-    """Build artifacts and retain phase-specific build dependency inventories."""
+    """Replace candidate artifacts and retain phase-specific build dependency inventories."""
     candidate_dir = candidate_dir.resolve()
     candidate_dir.mkdir(parents=True, exist_ok=True)
     source = Path.cwd()
@@ -196,6 +196,11 @@ def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None
                 "Build inventory has not been produced for this attempt.\n", encoding="utf-8"
             )
             inventory.with_suffix(".status").write_text("2\n", encoding="utf-8", newline="\n")
+    artifacts = candidate_dir / "dist"
+    artifacts.mkdir(exist_ok=True)
+    for path in artifacts.iterdir():
+        if path.name.endswith((".whl", ".tar.gz")) and path.is_file():
+            path.unlink()
     with tempfile.TemporaryDirectory(prefix=".venv-build-", dir=candidate_dir.parent) as directory:
         for target in targets:
             environment = str(Path(directory) / target)
@@ -213,7 +218,7 @@ def build(candidate_dir: Path, python: str, *, wheel_only: bool = False) -> None
                         "--python",
                         environment,
                         "--out-dir",
-                        str(candidate_dir / "dist"),
+                        str(artifacts),
                         str(source),
                     ],
                     check=True,

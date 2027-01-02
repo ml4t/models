@@ -198,13 +198,14 @@ def test_wheel(
         raise failures[0]
 
 
-def _core_quickstarts(root: Path, wheel: Path, python: Path, audit_dir: Path | None) -> None:
+def _core_quickstarts(root: Path, wheel: Path, python: Path | None, audit_dir: Path | None) -> None:
     failure = None
-    try:
-        _core_smoke(python)
-    except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
-        failure = error
-        print(f"core smoke failed: {error}", file=sys.stderr)
+    if python is not None:
+        try:
+            _core_smoke(python)
+        except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+            failure = error
+            print(f"core smoke failed: {error}", file=sys.stderr)
     blocks = root / "readme-blocks.json"
     script = str(Path(__file__).with_name("readme_smoke.py").resolve())
     renderer = _new_venv(root, "renderer", "3.12")
@@ -232,7 +233,8 @@ def _core_quickstarts(root: Path, wheel: Path, python: Path, audit_dir: Path | N
             str(blocks),
         ]
     )
-    _run([str(python), "-I", script, "--blocks", str(blocks)])
+    if python is not None:
+        _run([str(python), "-I", script, "--blocks", str(blocks)])
     if failure is not None:
         raise failure
 
@@ -241,9 +243,17 @@ def _test_profile(
     root: Path, wheel: Path, python_version: str, mode: str, audit_dir: Path | None
 ) -> None:
     extra = "all" if mode == "full" else mode
-    python = _new_venv(root, mode, python_version)
     requirement = str(wheel) if mode == "core" else f"{wheel}[{extra}]"
-    _run(["uv", "pip", "install", "--python", str(python), requirement])
+    try:
+        python = _new_venv(root, mode, python_version)
+        _run(["uv", "pip", "install", "--python", str(python), requirement])
+    except (subprocess.CalledProcessError, RuntimeError, OSError):
+        if mode == "core":
+            try:
+                _core_quickstarts(root, wheel, None, audit_dir)
+            except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+                print(f"independent renderer preparation failed: {error}", file=sys.stderr)
+        raise
     inventory_failure = None
     runtime_inventory = (
         audit_dir / f"runtime-{extra}-requirements.txt"

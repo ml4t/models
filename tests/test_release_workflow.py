@@ -796,6 +796,48 @@ def test_build_backend_failure_preserves_actual_phase_inventories_and_audits(
     assert not list((directory / "dist").glob("*.whl"))
 
 
+def test_metadata_checks_current_sdist_after_wheel_failure_without_scanning_stale_wheels(
+    tmp_path, bash_executable
+):
+    _build_phase_project(tmp_path, True)
+    project = tmp_path / "pyproject.toml"
+    project.write_text(
+        project.read_text()
+        .replace("[project]\n", '[project]\nreadme={file="README.rst",content-type="text/x-rst"}\n')
+        .replace('include=["src",', 'include=["README.rst", "src",')
+    )
+    readme = tmp_path / "README.rst"
+    invalid = ".. missing-ci-metadata-directive::\n"
+    readme.write_text(invalid)
+    settings = {**os.environ, "UV_PYTHON": sys.executable}
+    command = [sys.executable, "scripts/ci/candidate.py", "build", "candidate"]
+    subprocess.run([*command, "--wheel"], cwd=tmp_path, env=settings, check=True)
+    (stale_wheel,) = (tmp_path / "candidate/dist").glob("*.whl")
+    project.write_text(project.read_text().replace('version="0.0.1"', 'version="0.0.2"'))
+    hook = tmp_path / "hatch_build.py"
+    hook.write_text(
+        hook.read_text() + "        if self.target_name == 'wheel':\n"
+        "            raise RuntimeError('intentional wheel backend failure')\n"
+    )
+    execute = partial(
+        _run_workflow_step, _workflow("ci.yml")["jobs"], tmp_path, bash_executable, settings
+    )
+    execute("build-candidate", "Install build checks", 0, "metadata-tools")
+    for text, expected, label in (
+        ("Valid current source distribution.\n", 0, "available-sdist"),
+        (invalid, 1, "invalid-current-sdist"),
+        ("Restored current source distribution.\n", 0, "restored-current-sdist"),
+    ):
+        readme.write_text(text)
+        result = subprocess.run(command, cwd=tmp_path, env=settings, capture_output=True, text=True)
+        (tmp_path / f"{label}-build.stdout").write_text(result.stdout)
+        (tmp_path / f"{label}-build.stderr").write_text(result.stderr)
+        assert result.returncode != 0
+        assert "intentional wheel backend failure" in result.stderr
+        execute("build-candidate", "Verify package metadata", expected, label)
+        assert not stale_wheel.exists(), "an earlier wheel remained in the current build output"
+
+
 @pytest.fixture
 def documentation_job_inputs(tmp_path):
     for relative in (
@@ -819,35 +861,66 @@ def documentation_job_inputs(tmp_path):
 
 def _run_documentation_job(directory, bash_executable, *, core_only=False):
     job = _workflow("ci.yml")["jobs"]["docs"]
-    command = next(
-        step["run"] for step in job["steps"] if step.get("name") == "Execute documentation examples"
-    )
-    if core_only:
-        command = command.split("uv run pytest", 1)[0]
-    command = (
-        next(step["run"] for step in job["steps"] if step.get("name") == "Build docs")
-        + "\n"
-        + command
-    )
-    command += "\n" + "\n".join(
-        step["run"]
+    names = {
+        "Build docs",
+        "Execute quickstart examples",
+        "Check root documentation links",
+        "Check documentation links",
+    }
+    if not core_only:
+        names.add("Execute documentation examples")
+    settings = {
+        **os.environ,
+        "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+        "PYTHONPATH": str(ROOT),
+        "UV_PROJECT_ENVIRONMENT": sys.prefix,
+        "UV_NO_SYNC": "1",
+        "ML4T_DOCS_COMMIT": COMMIT,
+    }
+    results = [
+        subprocess.run(
+            [bash_executable, "-e", "-c", step["run"]],
+            cwd=directory,
+            env=settings,
+            capture_output=True,
+            text=True,
+        )
         for step in job["steps"]
-        if step.get("name") in {"Check root documentation links", "Check documentation links"}
+        if step.get("name") in names
+    ]
+    return subprocess.CompletedProcess(
+        ["documentation workflow"],
+        next((result.returncode for result in results if result.returncode), 0),
+        "\n".join(result.stdout for result in results),
+        "\n".join(result.stderr for result in results),
     )
-    return subprocess.run(
-        [bash_executable, "-e", "-c", command],
-        cwd=directory,
-        env={
-            **os.environ,
-            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
-            "PYTHONPATH": str(ROOT),
-            "UV_PROJECT_ENVIRONMENT": sys.prefix,
-            "UV_NO_SYNC": "1",
-            "ML4T_DOCS_COMMIT": COMMIT,
-        },
-        capture_output=True,
-        text=True,
+
+
+def test_quickstart_failure_cannot_suppress_broader_guide_diagnostics(
+    documentation_job_inputs, bash_executable
+):
+    directory = documentation_job_inputs
+    readme = directory / "README.md"
+    original = readme.read_text()
+    readme.write_text(
+        original.replace("```python\n", "```python\nimport missing_ci_quickstart\n", 1)
     )
+    guide = directory / "docs/getting-started/independent-guide.md"
+    guide.write_text("```python\nimport missing_ci_guide_example\n```\n")
+    rejected = _run_documentation_job(directory, bash_executable)
+    (directory / "independent-examples-failed.stdout").write_text(rejected.stdout)
+    (directory / "independent-examples-failed.stderr").write_text(rejected.stderr)
+    assert rejected.returncode != 0
+    assert "missing_ci_quickstart" in rejected.stdout + rejected.stderr
+    assert "missing_ci_guide_example" in rejected.stdout + rejected.stderr, (
+        "a quickstart failure suppressed the broader guide diagnostics"
+    )
+    readme.write_text(original)
+    guide.write_text("```python\nfrom ml4t.models import PCAConfig\nPCAConfig(n_factors=1)\n```\n")
+    accepted = _run_documentation_job(directory, bash_executable)
+    (directory / "independent-examples-restored.stdout").write_text(accepted.stdout)
+    (directory / "independent-examples-restored.stderr").write_text(accepted.stderr)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
 
 
 @pytest.mark.parametrize(
@@ -1205,11 +1278,17 @@ def test_documented_markdown_examples_execute() -> None:
             "adjacency_nn": None,
         },
     }
+    failures = []
     for path in sorted(paths):
         namespace = {"__name__": "__main__", **inputs.get(path.relative_to(ROOT).as_posix(), {})}
-        readme_smoke.execute_isolated(
-            readme_smoke.execute_document, path, namespace, config_file=ROOT / "mkdocs.yml"
-        )
+        try:
+            readme_smoke.execute_isolated(
+                readme_smoke.execute_document, path, namespace, config_file=ROOT / "mkdocs.yml"
+            )
+        except RuntimeError as error:
+            failures.append(RuntimeError(f"{path.relative_to(ROOT)}: {error}"))
+    if failures:
+        raise ExceptionGroup("Documentation examples failed", failures)
 
 
 @pytest.mark.parametrize("quickstarts", [False, True])
@@ -2820,29 +2899,41 @@ def test_installed_renderer_dependencies_cannot_escape_strict_auditing(
         assert (tmp_path / "audit-reports/test-tools-core.status").read_text().strip() == "0"
 
 
-def test_core_smoke_failure_cannot_suppress_the_renderer_dependency_audit(
-    tmp_path, bash_executable, pinned_dependency_audit
+@pytest.mark.parametrize("failure", ["smoke", "install"])
+def test_core_failure_cannot_suppress_the_renderer_dependency_audit(
+    tmp_path, bash_executable, pinned_dependency_audit, failure
 ):
     _copy_source_and_installed_inputs(None, tmp_path)
     marker = tmp_path / "src/ml4t/models/py.typed"
     original = marker.read_bytes()
+    project = tmp_path / "pyproject.toml"
+    metadata = project.read_text()
     settings = {**os.environ, "UV_PYTHON": sys.executable}
     command = [
         sys.executable,
         "scripts/ci/test_wheel.py",
         "candidate",
         "--python-version",
-        sys.executable,
+        "3.13" if failure == "install" else sys.executable,
         "--mode",
         "core",
         "--audit-dir",
         "audit-reports",
     ]
     for missing in (True, False):
-        if missing:
+        if missing and failure == "smoke":
             marker.unlink()
+        elif missing:
+            project.write_text(
+                metadata.replace(
+                    "dependencies = [",
+                    "dependencies = [\n    \"missing-ci-core-probe==0; python_version == '3.13'\",",
+                    1,
+                )
+            )
         else:
             marker.write_bytes(original)
+            project.write_text(metadata)
         subprocess.run(
             [sys.executable, "scripts/ci/candidate.py", "build", "candidate"],
             cwd=tmp_path,
@@ -2854,8 +2945,10 @@ def test_core_smoke_failure_cannot_suppress_the_renderer_dependency_audit(
         (tmp_path / f"core-smoke-{label}.stdout").write_text(result.stdout)
         (tmp_path / f"core-smoke-{label}.stderr").write_text(result.stderr)
         assert (result.returncode != 0) == missing, result.stdout + result.stderr
-        if missing:
+        if missing and failure == "smoke":
             assert "AssertionError" in result.stderr, result.stderr
+        elif missing:
+            assert "missing-ci-core-probe" in result.stderr, result.stderr
         inventory = tmp_path / "audit-reports/tooling/test-tools-renderer-requirements.txt"
         assert inventory.is_file(), "core smoke failure suppressed the renderer inventory"
         assert "mkdocs==" in inventory.read_text().lower()
@@ -2874,7 +2967,8 @@ def test_core_smoke_failure_cannot_suppress_the_renderer_dependency_audit(
         )
         (tmp_path / f"core-smoke-audit-{label}.stdout").write_text(audit.stdout)
         (tmp_path / f"core-smoke-audit-{label}.stderr").write_text(audit.stderr)
-        assert audit.returncode == 0, audit.stdout + audit.stderr
+        expected = 2 if missing and failure == "install" else 0
+        assert audit.returncode == expected, audit.stdout + audit.stderr
         reports = tmp_path / "audit-reports"
         assert (reports / "test-tools-renderer.status").read_text().strip() == "0"
         assert json.loads((reports / "test-tools-renderer.json").read_text())["dependencies"]
@@ -3366,6 +3460,12 @@ def test_strict_docs_rejects_a_missing_site_anchor(documentation_job_inputs, cro
         "video-poster",
         "object-data",
         "embed-src",
+        "svg-use",
+        "svg-xlink",
+        "svg-image",
+        "svg-image-xlink",
+        "svg-feimage",
+        "input-image",
     ],
 )
 def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
@@ -3390,12 +3490,23 @@ def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
             "https://www.ml4trading.io/docs/models/getting-started/quickstart/",
         ),
     }
-    media = "srcset" in target or target in {"video-poster", "object-data", "embed-src"}
+    media = "srcset" in target or target in {
+        "video-poster",
+        "object-data",
+        "embed-src",
+        "svg-use",
+        "svg-xlink",
+        "svg-image",
+        "svg-image-xlink",
+        "svg-feimage",
+        "input-image",
+    }
     if media:
         images = directory / "docs/images"
         images.mkdir(exist_ok=True)
         (images / "qualified-ci-responsive.svg").write_text(
-            '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>'
+            '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">'
+            '<symbol id="qualified-icon"></symbol></svg>'
         )
         fallback = "../images/qualified-ci-responsive.svg"
         missing = "../images/missing-ci-responsive.svg"
@@ -3408,6 +3519,12 @@ def test_prose_ci_rejects_broken_raw_html_links_in_the_generated_site(
             "video-poster": f'<video src="{fallback}" poster="{missing}"></video>',
             "object-data": f'<object data="{missing}" type="image/svg+xml"></object>',
             "embed-src": f'<embed src="{missing}" type="image/svg+xml">',
+            "svg-use": f'<svg><use href="{missing}#qualified-icon"></use></svg>',
+            "svg-xlink": f'<svg xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="{missing}#qualified-icon"></use></svg>',
+            "svg-image": f'<svg><image href="{missing}"></image></svg>',
+            "svg-image-xlink": f'<svg xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="{missing}"></image></svg>',
+            "svg-feimage": f'<svg><filter id="image-filter"><feImage href="{missing}"></feImage></filter></svg>',
+            "input-image": f'<input type="image" src="{missing}">',
         }[target]
         links[target] = (
             media_markup,
