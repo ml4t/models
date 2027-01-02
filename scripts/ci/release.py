@@ -7,6 +7,7 @@ import json
 import re
 import runpy
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -135,15 +136,21 @@ def verify_install(
         "python",
         "-I",
         str(script),
-        "--expected-version",
-        version,
     ]
-    for attempt in range(attempts):
-        result = subprocess.run(command, check=False)
-        if result.returncode == 0:
-            return
-        if attempt + 1 < attempts:
-            time.sleep(retry_seconds)
+    with tempfile.TemporaryDirectory(prefix="ml4t-readme-") as directory:
+        blocks = str(Path(directory) / "blocks.json")
+        extract = command.copy()
+        extract[extract.index(f"{name}=={version}")] = f"{name}[docs]=={version}"
+        extract.extend(["--write-blocks", blocks])
+        command.extend(["--blocks", blocks, "--expected-version", version])
+        for attempt in range(attempts):
+            result = subprocess.run(extract, check=False)
+            if result.returncode == 0:
+                result = subprocess.run(command, check=False)
+                if result.returncode == 0:
+                    return
+            if attempt + 1 < attempts:
+                time.sleep(retry_seconds)
     raise RuntimeError(f"failed to install and exercise {name} {version} from PyPI")
 
 

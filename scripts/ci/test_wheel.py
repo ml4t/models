@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -26,9 +28,10 @@ REPOSITORY_ONLY_TESTS = frozenset(
 )
 
 DOCUMENTATION_TEST_INPUTS = (
+    Path("scripts/ci/readme_smoke.py"),
     Path("README.md"),
-    Path("docs/getting-started/quickstart.md"),
-    Path("docs/user-guide/stochastic-discount-factor.md"),
+    Path("mkdocs.yml"),
+    Path("docs"),
 )
 
 
@@ -59,8 +62,13 @@ def _new_venv(root: Path, name: str, python_version: str) -> Path:
 
 def _installed_test_paths(root: Path, mode: str) -> list[str]:
     tests = root / "tests"
-    if mode == "core":
-        return [str(tests / name) for name in CORE_TESTS]
+    if mode in {"core", "integration"}:
+        names = (
+            CORE_TESTS
+            if mode == "core"
+            else ("test_integration_backtest.py", "test_integration_surfaces.py")
+        )
+        return [str(tests / name) for name in names]
     return [
         str(path)
         for path in sorted(tests.glob("test_*.py"))
@@ -139,50 +147,192 @@ def _check_consumer_types(python: Path, consumer: Path, root: Path) -> None:
         raise RuntimeError("installed-wheel consumer type check did not reject an invalid use")
 
 
-def test_wheel(candidate_dir: Path, python_version: str, mode: str) -> None:
+def _inventory(python: Path, destination: Path, *, include: tuple[str, ...] = ()) -> None:
+    _run(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("candidate.py")),
+            "inventory",
+            str(destination),
+            "--python",
+            str(python),
+            "--exclude-project",
+            *(argument for requirement in include for argument in ("--include", requirement)),
+        ]
+    )
+
+
+def _install(python: Path, requirements: list[str]) -> None:
+    _run(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("candidate.py")),
+            "install",
+            "--python",
+            str(python),
+            "--",
+            *requirements,
+        ]
+    )
+
+
+def test_wheel(
+    candidate_dir: Path, python_version: str, mode: str, *, audit_dir: Path | None = None
+) -> None:
     wheel = _wheel(candidate_dir)
+    outcomes = {}
+    failures = []
+    if audit_dir is not None:
+        audit_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        core_python = _new_venv(root, "core", python_version)
-        _run(["uv", "pip", "install", "--python", str(core_python), str(wheel)])
-        _core_smoke(core_python)
-
-        test_python = core_python
-        if mode == "full":
-            test_python = _new_venv(root, "full", python_version)
-            _run(
-                [
-                    "uv",
-                    "pip",
-                    "install",
-                    "--python",
-                    str(test_python),
-                    f"{wheel}[all]",
-                    "pytest>=9.0.3",
-                    "pytest-cov>=5.0.0",
-                    "ty>=0.0.32",
-                ]
-            )
-        else:
-            _run(
-                [
-                    "uv",
-                    "pip",
-                    "install",
-                    "--python",
-                    str(test_python),
-                    "pytest>=9.0.3",
-                    "ty>=0.0.32",
-                ]
-            )
-
         shutil.copytree("tests", root / "tests")
         shutil.copytree("examples", root / "examples")
         for source in DOCUMENTATION_TEST_INPUTS:
             destination = root / source
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
-        selected_tests = _installed_test_paths(root, mode)
+            if source.is_dir():
+                shutil.copytree(source, destination, dirs_exist_ok=True)
+            else:
+                shutil.copy2(source, destination)
+        for profile in ("core",) if mode == "core" else ("core", mode):
+            try:
+                _test_profile(root, wheel, python_version, profile, audit_dir)
+            except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+                failures.append(error)
+                outcomes[profile] = "failure"
+                print(f"{profile} profile failed: {error}", file=sys.stderr)
+            else:
+                outcomes[profile] = "success"
+            if audit_dir is not None:
+                (audit_dir / "installed-profiles.json").write_text(
+                    json.dumps(outcomes, indent=2) + "\n", encoding="utf-8"
+                )
+    if failures:
+        raise failures[0]
+
+
+def _core_quickstarts(root: Path, wheel: Path, python: Path | None, audit_dir: Path | None) -> None:
+    failure = None
+    if python is not None:
+        try:
+            _core_smoke(python)
+        except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+            failure = error
+            print(f"core smoke failed: {error}", file=sys.stderr)
+    blocks = root / "readme-blocks.json"
+    script = str(Path(__file__).with_name("readme_smoke.py").resolve())
+    renderer = _new_venv(root, "renderer", "3.12")
+    renderer_inventory = (
+        audit_dir / "tooling/test-tools-renderer-requirements.txt"
+        if audit_dir is not None
+        else root / "test-tools-renderer-requirements.txt"
+    )
+    try:
+        _install(renderer, [f"{wheel}[docs]"])
+    finally:
+        try:
+            _inventory(renderer, renderer_inventory)
+        except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+            failure = failure or error
+            print(f"renderer inventory failed: {error}", file=sys.stderr)
+    try:
+        _run(
+            [
+                str(renderer),
+                "-I",
+                script,
+                "--readme",
+                str(Path("README.md").resolve()),
+                "--write-blocks",
+                str(blocks),
+            ]
+        )
+    except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+        failure = failure or error
+        print(f"quickstart extraction failed: {error}", file=sys.stderr)
+    if python is not None and blocks.exists():
+        _run([str(python), "-I", script, "--blocks", str(blocks)])
+    if failure is not None:
+        raise failure
+
+
+def _test_profile(
+    root: Path, wheel: Path, python_version: str, mode: str, audit_dir: Path | None
+) -> None:
+    extra = "all" if mode == "full" else mode
+    requirement = str(wheel) if mode == "core" else f"{wheel}[{extra}]"
+    try:
+        python = _new_venv(root, mode, python_version)
+        _install(python, [requirement])
+    except (subprocess.CalledProcessError, RuntimeError, OSError):
+        if mode == "core":
+            try:
+                _core_quickstarts(root, wheel, None, audit_dir)
+            except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+                print(f"independent renderer preparation failed: {error}", file=sys.stderr)
+        raise
+    inventory_failure = None
+    runtime_inventory = (
+        audit_dir / f"runtime-{extra}-requirements.txt"
+        if audit_dir is not None
+        else root / f"runtime-{extra}-requirements.txt"
+    )
+    try:
+        _inventory(python, runtime_inventory)
+    except (subprocess.CalledProcessError, RuntimeError) as error:
+        inventory_failure = error
+        print(f"{mode} runtime inventory failed: {error}", file=sys.stderr)
+    quickstart_failure = None
+    if mode == "core":
+        try:
+            _core_quickstarts(root, wheel, python, audit_dir)
+        except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+            quickstart_failure = error
+            print(f"core quickstart failed: {error}", file=sys.stderr)
+    tools = ["pytest>=9.0.3", *(["pytest-cov>=5.0.0"] if mode == "full" else []), "ty>=0.0.32"]
+    _install(
+        python,
+        [
+            *(["--constraint", str(runtime_inventory)] if inventory_failure is None else []),
+            *tools,
+            *([f"{wheel}[docs]"] if mode == "full" else []),
+        ],
+    )
+    try:
+        tested_inventory = root / f"tested-{extra}-requirements.txt"
+        _inventory(python, tested_inventory)
+        before = set(runtime_inventory.read_text(encoding="utf-8").splitlines())
+        after = set(tested_inventory.read_text(encoding="utf-8").splitlines())
+        if not before.issubset(after):
+            raise RuntimeError(
+                f"{mode} tooling changed the exported runtime: {sorted(before - after)}"
+            )
+    except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+        inventory_failure = inventory_failure or error
+        print(f"{mode} test environment inventory failed: {error}", file=sys.stderr)
+    if audit_dir is not None:
+        try:
+            tooling = audit_dir / "tooling" / f"test-tools-{extra}-requirements.txt"
+            _inventory(
+                python,
+                tooling,
+                include=(*tools, *(["ml4t-models[docs]"] if mode == "full" else [])),
+            )
+        except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+            inventory_failure = inventory_failure or error
+            print(f"{mode} tooling inventory failed: {error}", file=sys.stderr)
+    _test_contracts(python, root, mode)
+    if inventory_failure is not None:
+        raise inventory_failure
+    if quickstart_failure is not None:
+        raise quickstart_failure
+
+
+def _test_contracts(test_python: Path, root: Path, mode: str) -> None:
+    selected_tests = _installed_test_paths(root, mode)
+    failure = None
+    try:
         _run(
             [
                 str(test_python),
@@ -194,23 +344,29 @@ def test_wheel(candidate_dir: Path, python_version: str, mode: str) -> None:
             ],
             cwd=root,
         )
-        consumer = root / "typed_consumer.py"
-        consumer.write_text(
-            "from ml4t.models import PCAConfig\n"
-            "config = PCAConfig(n_factors=1)\n"
-            "invalid: str = config.n_factors\n",
-            encoding="utf-8",
-        )
-        _check_consumer_types(test_python, consumer, root)
+    except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+        failure = error
+        print(f"{mode} installed API contracts failed: {error}", file=sys.stderr)
+    consumer = root / "typed_consumer.py"
+    consumer.write_text(
+        "from ml4t.models import PCAConfig\n"
+        "config = PCAConfig(n_factors=1)\n"
+        "invalid: str = config.n_factors\n",
+        encoding="utf-8",
+    )
+    _check_consumer_types(test_python, consumer, root)
+    if failure is not None:
+        raise failure
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("candidate_dir", type=Path)
     parser.add_argument("--python-version", required=True)
-    parser.add_argument("--mode", choices=("full", "core"), required=True)
+    parser.add_argument("--mode", choices=("full", "core", "integration"), required=True)
+    parser.add_argument("--audit-dir", type=Path)
     args = parser.parse_args()
-    test_wheel(args.candidate_dir, args.python_version, args.mode)
+    test_wheel(args.candidate_dir, args.python_version, args.mode, audit_dir=args.audit_dir)
 
 
 if __name__ == "__main__":

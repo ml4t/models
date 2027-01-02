@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
+import sys
 import tarfile
 import zipfile
 from email.parser import BytesParser
@@ -24,14 +26,6 @@ from scripts.ci import (
 )
 
 
-@pytest.fixture(scope="module")
-def candidate_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    directory = tmp_path_factory.mktemp("candidate")
-    subprocess.run(["uv", "build", "--out-dir", str(directory / "dist")], check=True)
-    candidate.create(directory, commit_sha="a" * 40, git_tree="b" * 40)
-    return directory
-
-
 def test_candidate_manifest_binds_artifacts_to_source_identity(candidate_dir: Path) -> None:
     candidate.verify(
         candidate_dir,
@@ -50,6 +44,27 @@ def test_candidate_manifest_binds_artifacts_to_source_identity(candidate_dir: Pa
         f"ml4t_models-{__version__}-py3-none-any.whl",
         f"ml4t_models-{__version__}.tar.gz",
     }
+
+
+def test_installed_core_readme_rejects_dependencies_supplied_only_by_docs(
+    candidate_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = Path(__file__).parents[1]
+    for relative in (*test_wheel.DOCUMENTATION_TEST_INPUTS, Path("tests"), Path("examples")):
+        source, destination = root / relative, tmp_path / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if source.is_dir():
+            shutil.copytree(source, destination)
+        else:
+            shutil.copy2(source, destination)
+    readme = tmp_path / "README.md"
+    original = readme.read_text()
+    readme.write_text(original.replace("```python\n", "```python\nimport yaml\n", 1))
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(subprocess.CalledProcessError):
+        test_wheel.test_wheel(candidate_dir, sys.executable, "full")
+    readme.write_text(original)
+    test_wheel.test_wheel(candidate_dir, sys.executable, "full")
 
 
 def test_candidate_verification_rejects_wrong_tag(candidate_dir: Path) -> None:

@@ -55,6 +55,7 @@ jobs:
           ML4T_DOCS_SITE=site RELEASE_COMMIT="$ML4T_DOCS_COMMIT" \
             RELEASE_VERSION="$ML4T_DOCS_VERSION" \
             uv run python scripts/ci/verify_docs_deployment.py
+          uv run python scripts/ci/readme_smoke.py --check-links --site site
 
       - name: Upload rendered documentation
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

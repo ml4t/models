@@ -84,8 +84,10 @@ dev = [
     "ty>=0.0.32",
     "pre-commit>=3.3.0",
     "torch>=2.13.0; python_version < '3.15'",
+    "ml4t-models[docs]",
 ]
 docs = [
+    "docutils>=0.23.1",
     "mkdocs>=1.6,<2",
     "mkdocs-material>=9.5.0",
     "mkdocstrings[python]>=0.24.0",
@@ -103,6 +105,7 @@ Changelog = "https://github.com/ml4t/models/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 test = [
+    "ml4t-models[docs]",
     "ml4t-specs>=0.2.0",
     "polars>=1.0.0",
     "pytest>=9.0.3",
@@ -165,7 +168,7 @@ python-version = "3.12"
 root = ["src"]
 
 [tool.ty.src]
-include = ["src"]
+include = ["src", "scripts/ci"]
 exclude = ["tests"]
 
 [tool.coverage.run]

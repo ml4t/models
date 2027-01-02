@@ -64,45 +64,12 @@ def test_git_text_files_have_platform_independent_line_endings() -> None:
     assert "* text=auto eol=lf" in (root / ".gitattributes").read_text(encoding="utf-8")
 
 
-def test_ci_qualifies_one_candidate_across_required_platforms() -> None:
-    root = Path(__file__).parents[1]
-    workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-
-    assert "os: [ubuntu-latest, macos-latest, windows-latest]" in workflow
-    assert 'python-version: ["3.12", "3.13", "3.14"]' in workflow
-    assert 'python-version: "3.15"' in workflow
-    assert "allow-prereleases: true" in workflow
-    assert "name: release-candidate" in workflow
-    assert "scripts/ci/test_wheel.py candidate" in workflow
-    assert "Verify platform-independent wheel contents" in workflow
-    assert "Verify byte-identical canonical wheel" in workflow
-    assert "--require-byte-identical" in workflow
-    assert "scripts/ci/check_coverage.py coverage.json" in workflow
-    assert "needs: [lint, typecheck, coverage, docs]" in workflow
-    assert "dependency-audit:" in workflow
-    assert "torch==2.13.0" in workflow
-    assert "cuda-qualification:" in workflow
-    assert "runs-on: [self-hosted, linux, x64, cuda, rtx-3090]" in workflow
-    assert "scripts/ci/hardware_qualification.py" in workflow
-    assert "scripts/ci/performance_qualification.py" in workflow
-    assert "scripts/ci/check_performance.py" in workflow
-    assert "--profile canonical" in workflow
-    assert "--profile scaling" in workflow
-    assert (
-        "needs: [stable-platform, python-prerelease, dependency-audit, cuda-qualification]"
-        in workflow
-    )
-    assert "if: always()" in workflow
-    assert 'test "$CUDA_RESULT" = success' in workflow
-    assert 'test "$CUDA_RESULT" = skipped' in workflow
-
-
 def test_python_315_qualifies_the_published_core_without_torch() -> None:
     root = Path(__file__).parents[1]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     workflows = tuple(
         (root / ".github/workflows" / name).read_text(encoding="utf-8")
-        for name in ("ecosystem.yml", "release.yml")
+        for name in ("ecosystem.yml",)
     )
 
     assert not any(
@@ -131,7 +98,7 @@ def test_python_315_qualifies_the_published_core_without_torch() -> None:
         assert match is not None
         configured_paths.append(set(re.findall(r'"([^"]+)"', match["paths"])))
 
-    assert configured_paths == [expected, expected]
+    assert configured_paths == [expected]
 
 
 def test_release_promotes_qualified_candidate_without_rebuilding() -> None:

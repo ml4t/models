@@ -111,7 +111,12 @@ declarations. Historical version-1 payloads, including unversioned `calendar: nu
 retain their null-as-inheritance behavior; pass `calendar=None` to disable calendars
 when adapting such a payload.
 
+The examples below assume an `AssetForecastResult` named `asset_forecast`, with future
+timestamps and asset IDs aligned with the price data.
+
 ```python
+from ml4t.models import backtest_inputs_from_asset_forecast
+
 inputs = backtest_inputs_from_asset_forecast(
     asset_forecast,
     prices_path="prices.parquet",

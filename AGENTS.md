@@ -54,6 +54,7 @@ uv run ty check
 uv run pytest tests/ -q --cov-report=json:coverage.json
 uv run python scripts/ci/check_coverage.py coverage.json
 uv run mkdocs build --strict
+uv run python scripts/ci/readme_smoke.py --check-links --site site
 uv build
 ```
 
